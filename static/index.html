@@ -1,0 +1,73 @@
+<!doctype html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="theme-color" content="#123f37">
+  <title>체크인 안심비서</title>
+  <link rel="stylesheet" href="/static/style.css">
+  <script src="/static/app.js" defer></script>
+</head>
+<body>
+  <header class="topbar"><div class="top-inner">
+    <a href="/" class="brand"><span class="brand-mark" aria-hidden="true">✓</span><span>체크인 안심비서</span></a>
+    <span id="role-label" class="role-label">여행객</span>
+  </div></header>
+  <main id="app">
+    <section id="create-view" hidden>
+      <div class="hero"><div class="hero-inner">
+        <h1>도착하기 전에,<br>숙소에 예약을 확인하세요.</h1>
+        <p>예약 내용을 확인하고 요청을 보내면, 숙소의 확답이나 회신이 도착할 때 알려드려요.</p>
+        <p id="mail-test-note" class="test-label" hidden>테스트 메일함 연결됨 · checkin.test 주소만 사용</p>
+        <button type="button" id="load-sample" class="secondary hero-button">일본 숙소 샘플로 체험</button>
+      </div></div>
+      <div class="content two-col">
+        <section class="card">
+          <h2>예약확인 메일 또는 파일</h2>
+          <label for="confirmation">예약확인서 내용 붙여넣기</label>
+          <textarea id="confirmation" rows="8" maxlength="12000" placeholder="숙소: 하버 교토 호텔&#10;투숙객: 김하늘&#10;예약번호: DEMO-KYOTO-2048&#10;체크인: YYYY-MM-DD"></textarea>
+          <div class="actions">
+            <label class="button secondary file-button" for="pdf">PDF 선택<input type="file" id="pdf" accept="application/pdf,.pdf"></label>
+            <label class="button secondary file-button" for="eml">메일 파일 선택<input type="file" id="eml" accept="message/rfc822,.eml"></label>
+            <button type="button" id="extract" class="secondary">예약 정보 읽기</button>
+          </div>
+          <div id="import-panel" hidden>
+            <label for="import-token">예약 메일함 연결 코드</label><input type="password" id="import-token" autocomplete="current-password">
+            <div class="actions"><button type="button" id="load-imports">최근 예약 메일 가져오기</button></div>
+            <label for="bookings-list">가져온 예약 선택</label><select id="bookings-list" aria-label="가져온 예약 선택"></select>
+          </div>
+        </section>
+        <section class="card">
+          <h2>예약 확인 요청</h2>
+          <form id="booking-form">
+            <label for="property_name">숙소명</label><input id="property_name" required maxlength="100">
+            <div class="fields">
+              <div><label for="guest">투숙객 이름</label><input id="guest" required maxlength="100"></div>
+              <div><label for="reference">예약번호</label><input id="reference" required maxlength="80"></div>
+              <div><label for="check_in">입실 날짜</label><input id="check_in" type="date" required></div>
+              <div><label for="check_out">퇴실 날짜 <small>선택</small></label><input id="check_out" type="date"></div>
+              <div><label for="arrival">현지 도착 시각 <small>선택</small></label><input id="arrival" type="time"></div>
+              <div><label for="hotel_reference">숙소 확인번호 <small>선택</small></label><input id="hotel_reference" maxlength="80"></div>
+            </div>
+            <label for="language">숙소에 보낼 문의 언어</label>
+            <select id="language"><option value="ko">한국어</option><option value="en">English</option><option value="ja">日本語</option></select>
+            <label class="checkbox"><input type="checkbox" id="international"> 해외 숙소 · 여권 제출 방법 함께 문의</label>
+            <div id="mail-fields" hidden>
+              <label for="property-email">숙소 공식 이메일</label><input type="email" id="property-email" maxlength="254">
+              <label for="traveler-email">회신 알림을 받을 이메일 <small>선택</small></label><input type="email" id="traveler-email" maxlength="254">
+              <label for="send-token">서비스 연결 코드</label><input type="password" id="send-token" autocomplete="current-password">
+            </div>
+            <p id="mail-note" class="notice" hidden>이 환경에서는 샘플로 자동 발송과 숙소 회신을 체험할 수 있어요.</p>
+            <p id="demo-note" class="notice" hidden>시연용 숙소 받은편지함으로 확인 메일이 전송됩니다.</p>
+            <button type="submit" id="create-request" class="primary full">예약 확인 메일 보내기</button>
+          </form>
+        </section>
+      </div>
+    </section>
+    <section id="detail-view" class="content detail" hidden>
+      <div id="detail"></div>
+    </section>
+    <div id="toast" role="status" aria-live="polite" hidden></div>
+  </main>
+</body>
+</html>
