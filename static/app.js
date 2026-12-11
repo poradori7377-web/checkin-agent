@@ -156,6 +156,13 @@ function setupCreate() {
     sampleMode = false;
     showMailFields();
   });
+  byId('one-touch-demo').addEventListener('click', event => act(event.currentTarget, async () => {
+    if (!byId('one-touch-consent').checked) throw new Error('먼저 예약 정보 전송과 회신 추적에 동의해 주세요.');
+    const sample = await api('/api/sample');
+    const parsed = await api('/api/parse', {method: 'POST', headers: {'Content-Type': 'text/plain'}, body: sample.text});
+    const result = await api('/api/requests', post({booking: parsed.booking, demo: true, consent_granted: true}));
+    location.assign(result.traveler_url);
+  }));
   byId('load-sample').addEventListener('click', event => act(event.currentTarget, async () => {
     const data = await api('/api/sample');
     byId('confirmation').value = data.text;

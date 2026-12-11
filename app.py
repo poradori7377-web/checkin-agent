@@ -24,7 +24,7 @@ from starlette.responses import FileResponse, JSONResponse
 from starlette.routing import Route
 from starlette.staticfiles import StaticFiles
 
-from booking import Delivery, Reservation, Store, pdf_text, sample_text, view
+from booking import BookingIntent, Delivery, Reservation, Store, pdf_text, sample_text, view
 from mail_delivery import (IMPORT_MAILBOX, IMAP_READY, LOCAL_MAIL_TEST, MAIL_READY, collect_replies,
                            confirmation_message_id, send, send_next, test_email)
 from reservation_mail import booking_key, parse_reservation_email, reservation_from_text
@@ -113,15 +113,30 @@ if JUDGE_ONLY:
         token = secrets.token_urlsafe(24)
         reservation_text = sample_text().replace('DEMO-KYOTO-2048', f'JUDGE-{token[:12]}')
         booking = reservation_from_text(reservation_text)
+        intent = BookingIntent.model_validate({**{key: booking[key] for key in ('property_name', 'guest', 'check_in', 'check_out')},
+                                                'traveler_email': 'guest@checkin.test'})
+        consent = store.authorize_booking_monitoring(intent, True)
         store.register_judge_trial(token, booking_key(booking['property_name'], booking['reference'], booking['check_in']),
-                                   int(os.getenv('CHECKIN_JUDGE_MAX_TRIALS', '100')))
+                                   consent['consent_token'], int(os.getenv('CHECKIN_JUDGE_MAX_TRIALS', '100')))
         message = EmailMessage()
         message['From'] = 'booking@checkin.test'
         message['To'] = 'agent@checkin.test'
         message['Subject'] = '심사용 일본 숙소 예약확인서'
         message.set_content(reservation_text)
         await run_in_threadpool(send, message)
-        return {'trial_token': token, 'stage': 'booking_mail_sent'}
+        await run_in_threadpool(collect_replies, store)
+        trial = store.judge_trial(token)
+        if trial['traveler']:
+            row = store.read(trial['traveler'], 'traveler')
+            for _ in range(60):
+                if row['delivery'] in ('sent', 'unknown', 'manual'):
+                    break
+                if row['delivery'] == 'queued':
+                    await run_in_threadpool(send_next, store, ORIGIN, 'delivery', trial['traveler'])
+                await asyncio.sleep(0.1)
+                row = store.read(trial['traveler'], 'traveler')
+            return {'trial_token': token, 'stage': 'confirmation_sent' if row['delivery'] == 'sent' else row['delivery']}
+        return {'trial_token': token, 'stage': 'booking_mail_pending'}
 
     @mcp.tool()
     async def read_judge_trial(trial_token: str) -> dict:
@@ -131,7 +146,11 @@ if JUDGE_ONLY:
             await run_in_threadpool(collect_replies, store)
             trial = store.judge_trial(trial_token)
         if trial['traveler']:
-            result = view(store.read(trial['traveler'], 'traveler'), 'traveler', ORIGIN, include_demo_host_link=False)
+            row = store.read(trial['traveler'], 'traveler')
+            if row['delivery'] == 'queued':
+                await run_in_threadpool(send_next, store, ORIGIN, 'delivery', trial['traveler'])
+                row = store.read(trial['traveler'], 'traveler')
+            result = view(row, 'traveler', ORIGIN, include_demo_host_link=False)
             for key in ('host_url', 'traveler_url', 'request_message', 'follow_up'):
                 if key != 'follow_up' or result['status'] == 'pending':
                     result.pop(key, None)
@@ -139,19 +158,6 @@ if JUDGE_ONLY:
         if trial['booking']:
             return {'stage': 'booking_imported', 'booking': json.loads(trial['booking'])}
         return {'stage': 'booking_mail_pending'}
-
-    @mcp.tool()
-    async def send_judge_confirmation(trial_token: str) -> dict[str, str]:
-        """예약 시 동의한 가상 예약의 완료 이벤트를 처리해 테스트 숙소에 확인 메일을 전송한다."""
-        row = store.dispatch_judge_trial(trial_token)
-        if row['delivery'] == 'queued':
-            await run_in_threadpool(send_next, store, ORIGIN, 'delivery', row['traveler'])
-        for _ in range(40):
-            row = store.read(row['traveler'], 'traveler')
-            if row['delivery'] in ('sent', 'unknown'):
-                break
-            await asyncio.sleep(0.15)
-        return {'delivery': row['delivery'], 'traveler_url': f"{ORIGIN}/check/{row['traveler']}"}
 
     @mcp.tool()
     async def reply_as_test_hotel(trial_token: str, outcome: Literal['replied', 'confirmed', 'missing', 'unavailable']) -> dict[str, str]:
@@ -184,6 +190,28 @@ if JUDGE_ONLY:
 
 
 if not JUDGE_ONLY:
+    @mcp.tool()
+    def authorize_booking_monitoring(intent: BookingIntent, consent_granted: bool) -> dict[str, str]:
+        """사용자가 구매 시 동의한 숙소·투숙객·입퇴실 일정을 등록한다. 예약확인 메일이 오면 일치하는 동의를 찾아 자동으로 요청을 보낸다."""
+        return store.authorize_booking_monitoring(intent, consent_granted)
+
+
+    @mcp.tool()
+    def get_booking_monitoring_status(consent_token: str) -> dict:
+        """예약 시 받은 동의 토큰으로 예약 메일 수신과 숙소 답변 추적 상태를 확인한다."""
+        consent = store.booking_consent(consent_token)
+        if consent['traveler']:
+            return {'stage': 'monitoring', **view(store.read(consent['traveler'], 'traveler'), 'traveler', ORIGIN,
+                                                   include_demo_host_link=False)}
+        if consent['status'] == 'booking_received':
+            return {'stage': 'booking_received_contact_unverified', 'booking': json.loads(consent['booking'])}
+        if consent['status'] == 'ambiguous_match':
+            return {'stage': 'booking_match_needs_confirmation', 'booking': json.loads(consent['booking'])}
+        if consent['status'] == 'expired':
+            return {'stage': 'consent_expired'}
+        return {'stage': 'awaiting_booking_confirmation_email', 'expires_at': consent['expires_at']}
+
+
     @mcp.tool()
     def get_demo_reservation() -> str:
         """시연용 가상 여행 예약확인서. 실명이나 실제 여권 정보가 없다."""
@@ -336,7 +364,8 @@ async def safe_errors(request, error):
 class PrivacyHeaders(BaseHTTPMiddleware):
     async def dispatch(self, request, call_next):
         source = request.headers.get('origin')
-        if request.method == 'POST' and source and source.rstrip('/') not in ALLOWED_ORIGINS:
+        request_origin = f'{request.url.scheme}://{request.url.netloc}'
+        if request.method == 'POST' and source and source.rstrip('/') not in (*ALLOWED_ORIGINS, request_origin):
             return JSONResponse({'error': '요청 출처를 확인해 주세요.'}, 403)
         response = await call_next(request)
         response.headers['Cache-Control'] = 'no-store'

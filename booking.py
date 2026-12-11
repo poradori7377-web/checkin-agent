@@ -44,6 +44,23 @@ class Reservation(BaseModel):
         return self
 
 
+class BookingIntent(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True, extra='forbid')
+
+    property_name: str = Field(min_length=1, max_length=100)
+    guest: str = Field(min_length=1, max_length=100)
+    check_in: date
+    check_out: date
+    traveler_email: str = Field(default='', max_length=254,
+        pattern=r'^(?:[A-Za-z0-9.!#$%&\x27*+/=?^_`{|}~-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+)?$')
+
+    @model_validator(mode='after')
+    def validate_stay_dates(self):
+        if self.check_out <= self.check_in:
+            raise ValueError('퇴실 날짜는 입실 날짜보다 뒤여야 해요.')
+        return self
+
+
 class Delivery(BaseModel):
     property_email: str = Field(default='', max_length=254, pattern=r'^(?:[A-Za-z0-9.!#$%&\x27*+/=?^_`{|}~-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+)?$')
     traveler_email: str = Field(default='', max_length=254, pattern=r'^(?:[A-Za-z0-9.!#$%&\x27*+/=?^_`{|}~-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+)?$')
@@ -193,6 +210,20 @@ class Store:
             connection.execute('''CREATE TABLE IF NOT EXISTS judge_trials (
                 token TEXT PRIMARY KEY, dedupe TEXT UNIQUE NOT NULL, traveler TEXT
             )''')
+            judge_columns = {row['name'] for row in connection.execute('PRAGMA table_info(judge_trials)')}
+            if 'consent_token' not in judge_columns:
+                connection.execute("ALTER TABLE judge_trials ADD COLUMN consent_token TEXT NOT NULL DEFAULT ''")
+            connection.execute('''CREATE TABLE IF NOT EXISTS booking_consents (
+                consent_token TEXT PRIMARY KEY, property_name TEXT NOT NULL, guest TEXT NOT NULL,
+                check_in TEXT NOT NULL, check_out TEXT NOT NULL, granted_at TEXT NOT NULL,
+                expires_at TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'authorized',
+                booking TEXT NOT NULL DEFAULT '', traveler TEXT NOT NULL DEFAULT '',
+                traveler_email TEXT NOT NULL DEFAULT ''
+            )''')
+            consent_columns = {row['name'] for row in connection.execute('PRAGMA table_info(booking_consents)')}
+            if 'traveler_email' not in consent_columns:
+                connection.execute("ALTER TABLE booking_consents ADD COLUMN traveler_email TEXT NOT NULL DEFAULT ''")
+            connection.execute('CREATE INDEX IF NOT EXISTS booking_consent_match ON booking_consents(status, check_in, check_out)')
 
     @contextmanager
     def connect(self):
@@ -218,33 +249,76 @@ class Store:
                                 'booking_details_to_property_and_reply_tracking' if consent_granted else ''))
         return self.read(traveler, 'traveler')
 
-    def import_reservation(self, dedupe, booking_json, property_email='', traveler_email='', consent_granted=False):
+    def import_reservation(self, dedupe, booking_json, property_email=''):
         parsed = json.loads(booking_json)
         booking = Reservation.model_validate({key: value for key, value in parsed.items()
                                              if key in Reservation.model_fields and value != ''})
-        if not consent_granted:
-            property_email = ''
-            traveler_email = ''
-        traveler = secrets.token_urlsafe(24) if property_email else ''
-        host = secrets.token_urlsafe(24) if property_email else ''
-        delivery = Delivery(property_email=property_email, traveler_email=traveler_email)
+        traveler = ''
         with self.connect() as connection:
             inserted = connection.execute('''INSERT OR IGNORE INTO imported_reservations(dedupe, booking, imported_at, traveler)
-                VALUES (?, ?, ?, ?)''', (dedupe, booking_json, now(), traveler)).rowcount
-            if inserted and property_email:
-                connection.execute('''INSERT INTO requests(traveler, host, mail_ref, booking, demo, created_at, property_email, traveler_email,
-                    delivery, consented_at, consent_scope) VALUES (?, ?, ?, ?, 0, ?, ?, ?, 'queued', ?, ?)''',
-                    (traveler, host, secrets.token_urlsafe(24), booking.model_dump_json(), now(),
-                     delivery.property_email, delivery.traveler_email, now(),
-                     'booking_details_to_property_and_reply_tracking'))
+                VALUES (?, ?, ?, '')''', (dedupe, booking_json, now())).rowcount
+            if not inserted:
+                return False
+            candidates = connection.execute('''SELECT * FROM booking_consents WHERE status='authorized'
+                AND check_in=? AND check_out=? AND expires_at>? ORDER BY granted_at''',
+                (booking.check_in.isoformat(), booking.check_out.isoformat() if booking.check_out else '', now())).fetchall()
+            matches = [candidate for candidate in candidates
+                       if match_key(candidate['property_name']) == match_key(booking.property_name) and
+                       match_key(candidate['guest']) == match_key(booking.guest)]
+            consent = matches[0] if len(matches) == 1 else None
+            if len(matches) > 1:
+                for candidate in matches:
+                    connection.execute("UPDATE booking_consents SET status='ambiguous_match', booking=? WHERE consent_token=?",
+                                       (booking.model_dump_json(), candidate['consent_token']))
+            if consent:
+                connection.execute("UPDATE booking_consents SET status='booking_received', booking=? WHERE consent_token=?",
+                                   (booking.model_dump_json(), consent['consent_token']))
+                if property_email:
+                    delivery = Delivery(property_email=property_email, traveler_email=consent['traveler_email'])
+                    traveler, host = (secrets.token_urlsafe(24) for _ in range(2))
+                    connection.execute('''INSERT INTO requests(traveler, host, mail_ref, booking, demo, created_at, property_email, traveler_email,
+                        delivery, consented_at, consent_scope) VALUES (?, ?, ?, ?, 0, ?, ?, ?, 'queued', ?, ?)''',
+                        (traveler, host, secrets.token_urlsafe(24), booking.model_dump_json(), now(),
+                         delivery.property_email, delivery.traveler_email, consent['granted_at'],
+                         'booking_details_to_property_and_reply_tracking' +
+                         ('|email_updates' if consent['traveler_email'] else '')))
+                    connection.execute('UPDATE imported_reservations SET traveler=? WHERE dedupe=?', (traveler, dedupe))
+                    connection.execute("UPDATE booking_consents SET status='consumed', traveler=? WHERE consent_token=?",
+                                       (traveler, consent['consent_token']))
         return bool(inserted)
 
-    def register_judge_trial(self, trial_token, dedupe, max_trials=100):
+    def authorize_booking_monitoring(self, intent, consent_granted):
+        if not consent_granted:
+            raise PermissionError('예약 후 숙소 확인 추적에 동의하지 않았어요.')
+        token = secrets.token_urlsafe(24)
+        granted_at = now()
+        expires_at = (datetime.now(timezone.utc) + timedelta(hours=24)).isoformat(timespec='seconds')
+        with self.connect() as connection:
+            connection.execute('''INSERT INTO booking_consents(consent_token, property_name, guest, check_in, check_out, granted_at, expires_at, traveler_email)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)''',
+                (token, intent.property_name, intent.guest, intent.check_in.isoformat(), intent.check_out.isoformat(),
+                 granted_at, expires_at, intent.traveler_email))
+        return {'consent_token': token, 'granted_at': granted_at, 'expires_at': expires_at,
+                'scope': 'booking_details_to_property_and_reply_tracking' +
+                         ('|email_updates' if intent.traveler_email else '')}
+
+    def booking_consent(self, token):
+        with self.connect() as connection:
+            row = connection.execute('SELECT * FROM booking_consents WHERE consent_token=?', (token,)).fetchone()
+            if row and row['status'] == 'authorized' and row['expires_at'] <= now():
+                connection.execute("UPDATE booking_consents SET status='expired' WHERE consent_token=?", (token,))
+                row = connection.execute('SELECT * FROM booking_consents WHERE consent_token=?', (token,)).fetchone()
+        if not row:
+            raise LookupError('예약 안심 확인 동의를 찾을 수 없어요.')
+        return dict(row)
+
+    def register_judge_trial(self, trial_token, dedupe, consent_token, max_trials=100):
         with self.connect() as connection:
             connection.execute('BEGIN IMMEDIATE')
             if connection.execute('SELECT COUNT(*) FROM judge_trials').fetchone()[0] >= max_trials:
                 raise PermissionError('심사용 체험 횟수 한도에 도달했어요.')
-            connection.execute('INSERT INTO judge_trials(token, dedupe) VALUES (?, ?)', (trial_token, dedupe))
+            connection.execute('INSERT INTO judge_trials(token, dedupe, consent_token) VALUES (?, ?, ?)',
+                               (trial_token, dedupe, consent_token))
 
     def judge_trial_count(self):
         with self.connect() as connection:
@@ -252,31 +326,12 @@ class Store:
 
     def judge_trial(self, trial_token):
         with self.connect() as connection:
-            row = connection.execute('''SELECT judge_trials.traveler, imported_reservations.booking FROM judge_trials
+            row = connection.execute('''SELECT COALESCE(judge_trials.traveler, imported_reservations.traveler) AS traveler,
+                imported_reservations.booking FROM judge_trials
                 LEFT JOIN imported_reservations USING(dedupe) WHERE judge_trials.token=?''', (trial_token,)).fetchone()
         if not row:
             raise LookupError('심사용 체험을 먼저 시작해 주세요.')
         return dict(row)
-
-    def dispatch_judge_trial(self, trial_token):
-        trial = self.judge_trial(trial_token)
-        if trial['traveler']:
-            return self.read(trial['traveler'], 'traveler')
-        if not trial['booking']:
-            raise ValueError('테스트 예약 메일을 읽는 중이에요. 잠시 뒤 예약 정보부터 확인해 주세요.')
-        booking = json.loads(trial['booking'])
-        reservation = Reservation.model_validate({key: value for key, value in booking.items() if key in Reservation.model_fields})
-        traveler, host = (secrets.token_urlsafe(24) for _ in range(2))
-        with self.connect() as connection:
-            updated = connection.execute('UPDATE judge_trials SET traveler=? WHERE token=? AND traveler IS NULL',
-                                         (traveler, trial_token)).rowcount
-            if updated:
-                connection.execute('''INSERT INTO requests(traveler, host, mail_ref, booking, demo, created_at, property_email, traveler_email, delivery)
-                    VALUES (?, ?, ?, ?, 0, ?, 'hotel@checkin.test', 'guest@checkin.test', 'queued')''',
-                    (traveler, host, secrets.token_urlsafe(24), reservation.model_dump_json(), now()))
-                connection.execute("UPDATE requests SET consented_at=?, consent_scope='contest_simulation_opt_in' WHERE traveler=?",
-                                   (now(), traveler))
-        return self.read(self.judge_trial(trial_token)['traveler'], 'traveler')
 
     def imported_reservations(self):
         with self.connect() as connection:
@@ -416,6 +471,10 @@ class Store:
 
 def now():
     return datetime.now(timezone.utc).isoformat(timespec='seconds')
+
+
+def match_key(value):
+    return re.sub(r'[^\w]', '', value.casefold(), flags=re.UNICODE)
 
 
 def has_confirmation_evidence(booking_json, message):

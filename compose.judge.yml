@@ -17,6 +17,9 @@ services:
       PUBLIC_BASE_URL: ${PUBLIC_BASE_URL:?Set the public HTTPS origin for MCP}
       CHECKIN_JUDGE_ONLY: "1"
       CHECKIN_LOCAL_MAIL_TEST: "1"
+      CHECKIN_SEND_TOKEN: judge-only-test-token
+      CHECKIN_AUTO_SEND_IMPORTED: "1"
+      CHECKIN_AUTO_PROPERTY_EMAILS: '{"하버 교토 호텔":"hotel@checkin.test"}'
       CHECKIN_SMTP_HOST: 127.0.0.1
       CHECKIN_SMTP_PORT: "3025"
       CHECKIN_MAIL_FROM: agent@checkin.test

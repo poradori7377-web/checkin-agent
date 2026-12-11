@@ -16,11 +16,15 @@
   <main id="app">
     <section id="create-view" hidden>
       <div class="hero"><div class="hero-inner">
-        <h1>도착하기 전에,<br>숙소에 예약을 확인하세요.</h1>
-        <p>예약확인서의 핵심 정보를 정리해 숙소에 확인을 요청하고, 숙소가 실제로 예약을 확인했는지 답변을 추적해요.</p>
+        <h1>예약은 한 번,<br>확인은 안심비서가.</h1>
+        <p>구매할 때 동의하면 예약확인 메일을 자동으로 읽고, 숙소 확인 요청과 회신 추적을 이어서 처리해요.</p>
         <p id="mail-test-note" class="test-label" hidden>테스트 메일함 연결됨 · checkin.test 주소만 사용</p>
-        <button type="button" id="load-sample" class="secondary hero-button">일본 숙소 샘플로 체험</button>
+        <label class="checkbox hero-consent"><input type="checkbox" id="one-touch-consent"> 예약 정보 전송과 숙소 회신 추적에 동의합니다.</label>
+        <button type="button" id="one-touch-demo" class="primary">동의하고 원터치 체험</button>
+        <p class="hero-note">가상 구매 체험 · 실제 예약 연동은 예약 플랫폼 연결이 필요합니다.</p>
       </div></div>
+      <details class="manual-tools">
+        <summary>예약 메일이나 파일을 직접 확인하기</summary>
       <div class="content two-col">
         <section class="card">
           <h2>예약확인 메일 또는 파일</h2>
@@ -71,6 +75,7 @@
           </form>
         </section>
       </div>
+      </details>
     </section>
     <section id="detail-view" class="content detail" hidden>
       <div id="detail"></div>
