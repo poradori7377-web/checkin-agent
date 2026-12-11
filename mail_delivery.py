@@ -36,21 +36,21 @@ def confirmation_message_id(host_token):
     domain = parseaddr(MAIL_FROM)[1].split('@')[-1]
     return f'<checkin.{host_token}@{domain}>'
 
-STATUS_LABELS = {'confirmed': '입실 확인 완료', 'missing': '예약을 찾을 수 없음',
-                 'unavailable': '입실 어려움', 'replied': '숙소 회신 도착'}
+STATUS_LABELS = {'confirmed': '숙소 예약 확인 완료', 'missing': '숙소에서 예약을 찾지 못함',
+                 'unavailable': '입실 어려움', 'replied': '답변 도착 · 예약 확인 미완료'}
 REPLY_CODES = {
     'CONFIRMED': 'confirmed', 'NOT FOUND': 'missing', 'UNAVAILABLE': 'unavailable',
     'CHECK-IN IS CONFIRMED': 'confirmed', 'WE CANNOT FIND YOUR RESERVATION': 'missing',
-    '입실 가능': 'confirmed', '입실 가능합니다': 'confirmed', '예약을 찾을 수 없음': 'missing',
+    '예약 확인 완료': 'confirmed', '입실 가능': 'confirmed', '입실 가능합니다': 'confirmed', '예약을 찾을 수 없음': 'missing',
     '예약을 찾을 수 없습니다': 'missing', '입실 불가': 'unavailable',
-    'チェックイン可能': 'confirmed', 'チェックイン可能です': 'confirmed',
+    '予約確認完了': 'confirmed', 'チェックイン可能': 'confirmed', 'チェックイン可能です': 'confirmed',
     '予約が見つかりません': 'missing', 'チェックイン不可': 'unavailable',
 }
 SUBJECT = {'ko': '숙소 예약 확인 요청', 'en': 'Please confirm the reservation', 'ja': '宿泊予約の確認のお願い'}
 PROMPT = {
-    'ko': '링크에서 답변하거나, 이 메일의 첫 줄에 입실 가능 / 예약을 찾을 수 없음 / 입실 불가 중 하나를 적어 회신해 주세요. 추가 설명도 적으실 수 있습니다.',
-    'en': 'Please use the link to respond, or reply with CONFIRMED / NOT FOUND / UNAVAILABLE on the first line. You can add details below.',
-    'ja': 'リンクから回答するか、メールの1行目に「チェックイン可能」「予約が見つかりません」「チェックイン不可」のいずれかを記入してご返信ください。',
+    'ko': '예약번호·투숙객명·입실 날짜를 예약 시스템에서 대조한 뒤 링크에서 결과를 선택해 주세요. 이메일로 답할 때 첫 줄에는 아래 문구 중 하나만 적고, 다음 줄에 확인한 예약번호와 날짜를 알려주세요: 예약 확인 완료 / 예약을 찾을 수 없음 / 입실 불가. 일반 회신은 다른 문장으로 시작해 주세요.',
+    'en': 'Please match the guest name, booking reference, and check-in date in your reservation system, then reply through the link. For email, put exactly one of these on the first line, followed by the reference and date you checked: CONFIRMED / NOT FOUND / UNAVAILABLE. Start with another sentence for a general reply.',
+    'ja': '予約システムで宿泊者名・予約番号・チェックイン日を照合してから、リンクで結果を選択してください。メールで回答する場合、1行目には次のいずれかのみを記入し、2行目に照合した予約番号と日付を記入してください：「予約確認完了」「予約が見つかりません」「チェックイン不可」。通常の返信は別の文章から始めてください。',
 }
 
 
@@ -167,6 +167,10 @@ def import_booking_mail(inbox, store):
             continue
         try:
             queue_reservation(store, raw)
-        except (LookupError, UnicodeError, ValueError):
+        except (LookupError, UnicodeError, ValueError) as error:
+            log.warning('Could not parse a reservation email (%s)', type(error).__name__)
+            store.record_import_issue(uid.decode('ascii', errors='replace'),
+                                      '예약 정보 자동 인식에 실패했어요. 예약확인서를 직접 불러와 확인해 주세요.')
+            inbox.uid('store', uid, '+FLAGS', '(\\Seen)')
             continue
         inbox.uid('store', uid, '+FLAGS', '(\\Seen)')

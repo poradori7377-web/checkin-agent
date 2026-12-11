@@ -149,8 +149,14 @@ if JUDGE_ONLY:
         message['To'] = 'agent@checkin.test'
         message['Subject'] = 'Re: 宿泊予約の確認のお願い'
         message['In-Reply-To'] = confirmation_message_id(row['host'])
-        message.set_content({'replied': '確認してからご連絡します。', 'confirmed': 'チェックイン可能です。',
-                             'missing': '予約が見つかりません。'}[outcome])
+        if outcome == 'confirmed':
+            booking = Reservation.model_validate_json(row['booking'])
+            reference = booking.hotel_reference or booking.reference
+            reply_text = f'予約確認完了\n予約番号: {reference}\nチェックイン: {booking.check_in.isoformat()}'
+        else:
+            reply_text = {'replied': '確認してからご連絡します。',
+                          'missing': '予約が見つかりません。'}[outcome]
+        message.set_content(reply_text)
         send(message)
         collect_replies(store)
         send_next(store, ORIGIN, 'notification')
@@ -209,13 +215,22 @@ async def sample(request):
 async def capabilities(request):
     return JSONResponse({'mail_enabled': MAIL_ENABLED, 'email_reply': IMAP_READY,
                          'import_enabled': bool(IMAP_READY and IMPORT_MAILBOX and SEND_TOKEN),
+                         'auto_import_enabled': (os.getenv('CHECKIN_AUTO_SEND_IMPORTED') == '1' and
+                             bool(IMAP_READY and IMPORT_MAILBOX and MAIL_READY and SEND_TOKEN and MAIL_ENABLED)),
                          'mail_test': LOCAL_MAIL_TEST})
 
 
 async def imported(request):
     if not has_mail_access(request):
         raise PermissionError('메일함 연결 코드를 확인해 주세요.')
-    return JSONResponse({'bookings': [json.loads(row['booking']) for row in store.imported_reservations()]})
+    bookings = []
+    for row in store.imported_reservations():
+        booking = row['booking']
+        automation = row['automation']
+        if automation:
+            automation['traveler_url'] = f"{ORIGIN}/check/{automation.pop('traveler_token')}"
+        bookings.append({'booking': booking, 'automation': automation})
+    return JSONResponse({'bookings': bookings, 'issues': store.import_issues()})
 
 
 async def parse(request):
@@ -264,6 +279,13 @@ async def reply(request):
 async def passport(request):
     role, token = await request_state(request)
     return JSONResponse(view(store.passport_step(token, role), role, ORIGIN))
+
+
+async def precheckin_complete(request):
+    role, token = await request_state(request)
+    if role != 'traveler':
+        raise PermissionError('여행객 상태 링크에서만 등록 완료를 표시할 수 있어요.')
+    return JSONResponse(view(store.complete_precheckin(token), role, ORIGIN))
 
 
 async def safe_errors(request, error):
@@ -326,6 +348,7 @@ app = Starlette(routes=[
     Route('/api/requests', create, methods=['POST']),
     Route('/api/{role}/{token}', status),
     Route('/api/host/{token}/reply', reply, methods=['POST']),
+    Route('/api/traveler/{token}/precheckin-complete', precheckin_complete, methods=['POST']),
     Route('/api/{role}/{token}/passport', passport, methods=['POST']),
     *mcp_app.routes,
 ], lifespan=lifespan, exception_handlers={

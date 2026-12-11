@@ -2,7 +2,7 @@ const byId = id => document.getElementById(id);
 const escape = value => String(value ?? '').replace(/[&<>"']/g, char => ({
   '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;',
 }[char]));
-const fields = ['property_name', 'guest', 'reference', 'check_in', 'check_out', 'hotel_reference', 'arrival', 'language', 'international'];
+const fields = ['property_name', 'guest', 'reference', 'check_in', 'check_out', 'hotel_reference', 'arrival', 'language', 'international', 'precheckin_url'];
 const parts = location.pathname.split('/');
 const role = parts[1] === 'host' ? 'host' : 'traveler';
 const token = parts[2];
@@ -11,34 +11,51 @@ const endpoint = token ? `/api/${role}/${encodeURIComponent(token)}` : '';
 let toastTimer;
 let sampleMode = false;
 let mailEnabled = false;
+let autoImportEnabled = false;
+let selectedAutoImport = false;
 let importedBookings = [];
 let lastState = '';
 let mutating = false;
 
 const messages = {
   ko: {
-    host: '숙소 담당자', intro: '예약 시스템에서 확인한 뒤 여행객에게 결과를 알려주세요.',
-    pending: '회신 대기', confirmed: '입실 확인 완료', missing: '예약을 찾을 수 없음', unavailable: '입실 어려움', replied: '숙소 회신 도착',
+    host: '숙소 담당자', intro: '예약번호·투숙객명·입실 날짜를 예약 시스템과 대조한 뒤 확인 결과를 남겨주세요.',
+    pending: '예약 확인 전 · 답변 대기', confirmed: '숙소 예약 확인 완료', missing: '숙소에서 예약을 찾지 못함', unavailable: '입실 어려움', replied: '답변 도착 · 확인 미완료',
     guest: '투숙객', reference: '예약번호', date: '입실 날짜', arrival: '현지 도착 시각', unspecified: '미정',
-    reply: '숙소 회신', outcome: '확인 결과', select: '결과를 선택해 주세요', note: '여행객에게 남길 메모 (선택)',
+    reply: '숙소 확인 결과 등록', outcome: '예약 확인 결과', select: '확인 결과를 선택해 주세요', note: '확인 근거 또는 여행객에게 전할 내용',
+    hint: '예약번호·투숙객명·입실 날짜를 예약 시스템과 대조한 뒤 확인 결과를 남겨주세요. 일반 안내만 할 경우 “메시지만 보내기”를 선택하세요.',
+    evidenceRequired: '확인 결과에는 필수', evidenceHelp: '예약번호와 입실 날짜 등 실제로 확인한 내용을 적어 주세요.',
+    confirmedHint: '예: 예약번호 {reference}, 입실일 {date}가 확인되었습니다.', missingHint: '예: 해당 예약번호로 조회했으나 예약이 확인되지 않았습니다.',
+    unavailableHint: '예: 예약은 확인했으나 요청한 시간에 입실이 어렵습니다.', replyHint: '숙소에서 받은 답변 내용을 입력해 주세요.',
+    stepLabel: '예약 확인 진행 단계', stepBooking: '예약 정보 준비', stepRequest: '숙소에 확인 요청', stepReply: '숙소 답변 도착', stepResult: '확인 결과 안내',
     passport: '여권 확인', none: '별도 안내 없음', onsite: '현장에서 여권 제시', online: '숙소 공식 채널에서 사전 제출',
     submitted: '가상 여권 제출됨', received: '여권 접수 완료', send: '회신 등록',
     receipt: '여권 접수 확인', demo: '가상 예약 시연', replyOnly: '메시지만 보내기',
   },
   en: {
-    host: 'Property staff', intro: 'Check the reservation in your system and reply to the guest.',
-    pending: 'Awaiting reply', confirmed: 'Check-in confirmed', missing: 'Reservation not found', unavailable: 'Check-in unavailable', replied: 'Reply received',
+    host: 'Property staff', intro: 'Match the booking reference, guest name, and check-in date in your system before replying.',
+    pending: 'Awaiting reservation confirmation', confirmed: 'Reservation confirmed by property', missing: 'Property could not find reservation', unavailable: 'Check-in unavailable', replied: 'Reply received · confirmation pending',
     guest: 'Guest', reference: 'Booking reference', date: 'Check-in date', arrival: 'Arrival (local time)', unspecified: 'Unspecified',
-    reply: 'Property reply', outcome: 'Result', select: 'Select a result', note: 'Message to the guest (optional)',
+    reply: 'Record reservation check', outcome: 'Reservation check result', select: 'Select a result', note: 'Evidence or details for the guest',
+    hint: 'Match the booking reference, guest name, and check-in date in your system before replying. Choose “Send a message only” for a general response.',
+    evidenceRequired: 'required for a result', evidenceHelp: 'Add the booking reference and check-in date you actually checked.',
+    confirmedHint: 'Example: We confirmed reference {reference} for check-in on {date}.', missingHint: 'Example: We could not find a reservation under this booking reference.',
+    unavailableHint: 'Example: The reservation is confirmed, but check-in at the requested time is unavailable.', replyHint: 'Enter the message from the property.',
+    stepLabel: 'Reservation confirmation progress', stepBooking: 'Booking details ready', stepRequest: 'Confirmation requested', stepReply: 'Property replied', stepResult: 'Result shared',
     passport: 'Passport check', none: 'No instructions', onsite: 'Present passport at check-in', online: 'Submit through our official check-in channel',
     submitted: 'Sample passport submitted', received: 'Passport received', send: 'Send reply',
     receipt: 'Confirm passport receipt', demo: 'Demo reservation', replyOnly: 'Send a message only',
   },
   ja: {
-    host: '宿泊施設の担当者', intro: '予約システムで確認し、宿泊者に結果をお知らせください。',
-    pending: '回答待ち', confirmed: 'チェックイン可能', missing: '予約が見つからない', unavailable: 'チェックイン不可', replied: '回答を受信',
+    host: '宿泊施設の担当者', intro: '予約番号・宿泊者名・チェックイン日を予約システムで照合してから回答してください。',
+    pending: '予約確認の回答待ち', confirmed: '宿泊施設が予約を確認', missing: '宿泊施設で予約を確認できず', unavailable: 'チェックイン不可', replied: '回答あり・確認未完了',
     guest: '宿泊者名', reference: '予約番号', date: 'チェックイン日', arrival: '到着時刻（現地時間）', unspecified: '未定',
-    reply: '宿泊施設からの回答', outcome: '確認結果', select: '結果を選択してください', note: '宿泊者へのメモ（任意）',
+    reply: '予約確認結果を登録', outcome: '予約確認結果', select: '確認結果を選択してください', note: '確認した内容・宿泊者への説明',
+    hint: '予約番号・宿泊者名・チェックイン日を予約システムで照合してから回答してください。一般的な案内は「メッセージのみ送信」を選択します。',
+    evidenceRequired: '確認結果の場合は必須', evidenceHelp: '実際に照合した予約番号やチェックイン日を記入してください。',
+    confirmedHint: '例：予約番号{reference}、チェックイン日{date}を確認しました。', missingHint: '例：この予約番号では予約を確認できませんでした。',
+    unavailableHint: '例：予約は確認できましたが、ご希望の時間のチェックインはできません。', replyHint: '施設からの回答内容を入力してください。',
+    stepLabel: '予約確認の進捗', stepBooking: '予約情報を準備', stepRequest: '確認を依頼', stepReply: '施設から回答', stepResult: '確認結果を案内',
     passport: 'パスポートの確認', none: '案内なし', onsite: '現地でパスポートを提示', online: '施設の公式窓口で事前提出',
     submitted: 'サンプルのパスポートを提出済み', received: 'パスポート受領済み', send: '回答を送信',
     receipt: 'パスポートの受領を確認', demo: 'デモ用の予約', replyOnly: 'メッセージのみ送信',
@@ -79,6 +96,36 @@ function applyBooking(booking) {
   if (booking.property_email) byId('property-email').value = booking.property_email;
 }
 
+async function refreshImports() {
+  const code = byId('import-token').value.trim();
+  if (!code) return;
+  if (mailEnabled) byId('send-token').value = code;
+  const response = await api('/api/imported', {headers: {Authorization: `Bearer ${code}`}});
+  importedBookings = response.bookings;
+  const select = byId('bookings-list');
+  const selected = select.value;
+  select.replaceChildren(new Option(importedBookings.length ? '예약을 선택해 주세요' : '가져온 예약이 없어요', ''));
+  const autoResults = byId('auto-results');
+  autoResults.innerHTML = importedBookings.filter(item => item.automation).map(item => {
+    const booking = item.booking;
+    const state = item.automation;
+    const delivery = {queued: '확인 요청 발송 대기', sending: '확인 요청 전송 중', sent: '요청 전송 완료 · 숙소 답변 대기', unknown: '발송 결과 확인 필요'}[state.delivery] || '상태 확인 중';
+    const confirmation = {confirmed: '숙소 예약 확인 완료', missing: '숙소에서 예약을 찾지 못함', unavailable: '입실 어려움', replied: '답변 도착 · 확인 미완료', pending: '숙소 예약 확인 답변 대기'}[state.status] || '';
+    return `<article class="auto-item"><strong>${escape(booking.property_name)} · ${escape(booking.check_in)}</strong><p>${delivery}${confirmation ? ` · ${confirmation}` : ''}</p><a href="${escape(state.traveler_url)}">상세 상태 보기</a></article>`;
+  }).join('');
+  const issues = response.issues || [];
+  byId('import-issues').innerHTML = issues.length
+    ? `<section class="import-issue"><strong>자동 확인이 필요한 예약 메일 ${issues.length}건</strong><ul>${issues.map(issue =>
+      `<li>${escape(issue.reason)} <small>${escape(new Date(issue.detected_at).toLocaleString())}</small></li>`).join('')}</ul><p>예약확인서를 .eml 파일로 직접 불러와 확인해 주세요.</p></section>`
+    : '';
+  for (const [index, item] of importedBookings.entries()) {
+    const booking = item.booking;
+    const suffix = item.automation ? ' · 자동 요청 등록됨' : autoImportEnabled ? ' · 연락처 미등록, 검토 필요' : '';
+    select.add(new Option(`${booking.property_name} · ${booking.check_in}${suffix}`, index));
+  }
+  if (selected && Number(selected) < importedBookings.length) select.value = selected;
+}
+
 async function readConfirmation(body, contentType) {
   const result = await api('/api/parse', {method: 'POST', headers: {'Content-Type': contentType}, body});
   applyBooking(result.booking);
@@ -89,7 +136,13 @@ function setupCreate() {
   byId('create-view').hidden = false;
   api('/api/capabilities').then(data => {
     mailEnabled = data.mail_enabled;
+    autoImportEnabled = data.auto_import_enabled;
     byId('import-panel').hidden = !data.import_enabled;
+    if (data.import_enabled) {
+      byId('import-help').textContent = data.auto_import_enabled
+        ? '연결된 예약 메일함을 자동으로 확인합니다. 등록된 숙소 연락처와 일치하는 예약은 확인 요청을 자동 발송하고, 회신을 추적합니다. CHECKIN_AUTO_TRAVELER_EMAIL을 설정하면 답변 알림 메일도 받을 수 있어요. 나머지는 검토 대기 목록에 둡니다.'
+        : '예약 메일함 연결이 준비됐어요. 자동 발송을 켜면 등록된 숙소 연락처와 일치하는 새 예약에 확인 요청을 보냅니다.';
+    }
     byId('mail-test-note').hidden = !data.mail_test;
     showMailFields();
   }).catch(error => announce(error.message));
@@ -119,31 +172,39 @@ function setupCreate() {
   }
   byId('load-imports').addEventListener('click', event => act(event.currentTarget, async () => {
     const code = byId('import-token').value.trim();
-    const response = await api('/api/imported', {headers: {Authorization: `Bearer ${code}`}});
-    importedBookings = response.bookings;
-    const select = byId('bookings-list');
-    select.replaceChildren(new Option(importedBookings.length ? '예약을 선택해 주세요' : '가져온 예약이 없어요', ''));
-    for (const [index, booking] of importedBookings.entries()) {
-      select.add(new Option(`${booking.property_name} · ${booking.check_in}`, index));
-    }
+    await refreshImports();
     if (mailEnabled) byId('send-token').value = code;
-    if (importedBookings.length === 1) {
+    if (importedBookings.length === 1 && !importedBookings[0].automation) {
+      const select = byId('bookings-list');
       select.value = '0';
       select.dispatchEvent(new Event('change'));
     }
   }));
+  byId('import-token').addEventListener('blur', event => {
+    if (event.currentTarget.value.trim()) act(byId('load-imports'), refreshImports);
+  });
+  setInterval(() => {
+    if (!byId('import-panel').hidden && byId('import-token').value.trim()) refreshImports().catch(() => {});
+  }, 15000);
   byId('bookings-list').addEventListener('change', event => {
     if (event.currentTarget.value === '') return;
     sampleMode = false;
     showMailFields();
-    applyBooking(importedBookings[event.currentTarget.value]);
+    const item = importedBookings[event.currentTarget.value];
+    selectedAutoImport = Boolean(item.automation);
+    applyBooking(item.booking);
+    if (selectedAutoImport) announce('이 예약은 자동 확인 요청이 이미 등록되어 있어요. 위의 상태 링크에서 진행 상황을 확인해 주세요.');
   });
+  byId('booking-form').addEventListener('input', () => { selectedAutoImport = false; });
   byId('booking-form').addEventListener('submit', event => {
     event.preventDefault();
     act(byId('create-request'), async () => {
-      const booking = Object.fromEntries(fields.map(name => [name, name === 'international' ? byId(name).checked : byId(name).value]));
+      if (selectedAutoImport) throw new Error('자동 등록된 예약은 새 요청을 보내지 않아요. 먼저 상태 링크를 확인해 주세요.');
+      const booking = Object.fromEntries(fields.map(name => [name, name === 'international' ? byId(name).checked : byId(name).value.trim()]));
       booking.check_out ||= null;
       const demo = sampleMode && booking.reference === 'DEMO-KYOTO-2048';
+      const summary = `${booking.property_name}\n투숙객: ${booking.guest}\n예약번호: ${booking.reference}\n입실일: ${booking.check_in}${booking.check_out ? `\n퇴실일: ${booking.check_out}` : ''}\n받는 곳: ${demo ? '가상 시연 숙소' : byId('property-email').value.trim() || '숙소 이메일 입력 필요'}${booking.precheckin_url ? `\n사전 체크인 링크: ${new URL(booking.precheckin_url).hostname}` : ''}`;
+      if (!window.confirm(`아래 예약 정보로 숙소 확인 요청을 보낼까요?\n\n${summary}\n\n메일 전송은 숙소가 예약을 확인했다는 뜻이 아닙니다.`)) return;
       if (!demo && !mailEnabled) throw new Error('현재는 샘플로 메일을 보내볼 수 있어요. 위의 일본 숙소 샘플을 사용해 주세요.');
       const delivery = demo ? undefined : {property_email: byId('property-email').value.trim(), traveler_email: byId('traveler-email').value.trim()};
       if (!demo && !delivery.property_email) throw new Error('숙소 공식 이메일을 입력해 주세요.');
@@ -172,11 +233,18 @@ function messageCard(title, id, message, action) {
 }
 
 function travelerActions(data) {
+  const precheckinUrl = data.booking.precheckin_url || data.reply_precheckin_url;
+  const precheckin = precheckinUrl ? `<section class="card compact"><h2>숙소 사전 체크인</h2>
+    ${data.precheckin_completed_at ? `<p class="notice">여행객이 사전 등록 완료로 표시했어요 · ${escape(new Date(data.precheckin_completed_at).toLocaleString())}</p>` : '<p>숙소 공식 페이지에서 직접 등록하세요. 여권 정보는 이 앱을 거치지 않습니다.</p>'}
+    ${data.reply_precheckin_url ? '<p class="notice">이 링크는 숙소 이메일 회신에서 찾았어요. 열기 전에 발신자와 주소 도메인이 숙소 공식 정보와 일치하는지 확인하세요.</p>' : ''}
+    <div class="actions"><a class="button primary" href="${escape(precheckinUrl)}" target="_blank" rel="noopener noreferrer">숙소 사전 체크인 페이지 열기</a>
+    ${data.precheckin_completed_at ? '' : '<button type="button" id="precheckin-complete">사전 등록 완료 표시</button>'}</div>
+    <small>등록 완료 표시는 여행객의 확인이며, 숙소 시스템에서 검증된 상태는 아닙니다. 페이지 주소의 도메인이 숙소 공식 안내와 일치하는지 먼저 확인하세요.</small></section>` : '';
   if (data.status === 'pending' && data.delivery === 'demo_sent') {
-    return `<section class="card compact"><h2>확인 메일 전송 완료</h2>
-      <p>시연용 숙소 받은편지함에 확인 메일이 도착했어요. 숙소가 회신하면 이 화면에 바로 표시됩니다.</p>
+    return `<section class="card compact"><h2>시연 확인 요청을 보냈어요</h2>
+      <p>가상 숙소 받은편지함에 요청을 기록했어요. 실제 숙소에 메일이 전송된 것은 아니며, 아래에서 숙소 역할로 답변할 수 있어요.</p>
       <details><summary>보낸 메일 보기</summary><p>${escape(data.request_message).replaceAll('\n', '<br>')}</p></details>
-      <div class="actions"><a class="button primary" target="_blank" rel="noopener noreferrer" href="${escape(data.host_url)}">숙소 역할로 답변하기</a></div></section>`;
+      <div class="actions"><a class="button primary" target="_blank" rel="noopener noreferrer" href="${escape(data.host_url)}">숙소 역할로 답변하기</a></div></section>${precheckin}`;
   }
   if (data.status === 'pending' && data.delivery === 'manual') {
     return `<section class="card compact"><h2>숙소에 확인 요청 보내기</h2>
@@ -185,33 +253,51 @@ function travelerActions(data) {
       <div class="actions">
         <button type="button" class="primary" data-copy="inquiry">보낼 문구 복사</button>
         <a class="button" target="_blank" rel="noopener noreferrer" href="${escape(data.host_url)}">${data.demo ? '숙소 역할로 답변하기' : '숙소 화면 열기'}</a>
-      </div></section>`;
+      </div></section>${precheckin}`;
   }
   if (data.status === 'pending') {
-    const status = {queued: '메일 발송 대기 중', sending: '숙소에 메일 보내는 중', sent: '확인 메일 전송 완료',
+    const status = {queued: '메일 발송 대기 중', sending: '숙소에 메일 보내는 중', sent: '확인 요청 메일 전송됨 · 숙소 답변 대기',
       unknown: '메일 발송 결과를 확인할 수 없어요'}[data.delivery];
-    return `<section class="card compact"><h2>${status}</h2><p>${escape(data.property_email)}</p></section>`;
+    return `<section class="card compact"><h2>${status}</h2><p>${escape(data.delivery_explainer || '')}</p><p class="recipient">받는 주소 · ${escape(data.property_email)}</p>
+      ${data.delivery === 'sent' ? `<details><summary>보낸 확인 요청 내용</summary><p>${escape(data.request_message).replaceAll('\n', '<br>')}</p></details>` : ''}</section>${precheckin}`;
   }
-  if (data.follow_up) return messageCard('예약 플랫폼에 보낼 문의', 'follow-up', data.follow_up, '문의 초안 복사');
+  if (data.follow_up) return messageCard('예약 플랫폼에 보낼 문의', 'follow-up', data.follow_up, '문의 초안 복사') + precheckin;
   if (data.demo && (data.passport !== 'none' || data.status === 'replied')) {
-    return `<section class="card compact"><a class="button" target="_blank" rel="noopener noreferrer" href="${escape(data.host_url)}">숙소 역할 화면 다시 열기</a></section>`;
+    return `<section class="card compact"><a class="button" target="_blank" rel="noopener noreferrer" href="${escape(data.host_url)}">숙소 역할 화면 다시 열기</a></section>${precheckin}`;
   }
-  return '';
+  return precheckin;
 }
 
 function hostForm(data, strings) {
   if (!['pending', 'replied'].includes(data.status)) return '';
   return `<section class="card compact"><h2>${strings.reply}</h2><form class="staff-form" id="host-form">
+    <p class="form-hint">${strings.hint}</p>
     <div><label for="outcome">${strings.outcome}</label><select id="outcome" required>
       <option value="">${strings.select}</option><option value="confirmed">${strings.confirmed}</option>
       <option value="missing">${strings.missing}</option><option value="unavailable">${strings.unavailable}</option>
       <option value="replied">${strings.replyOnly}</option>
     </select></div>
-    <div><label for="host-note">${strings.note}</label><textarea id="host-note" rows="2" maxlength="500"></textarea></div>
+    <div><label for="host-note">${strings.note} <small>(${strings.evidenceRequired})</small></label><textarea id="host-note" rows="3" maxlength="500" placeholder="${escape(strings.replyHint)}"></textarea><small>${strings.evidenceHelp}</small></div>
     ${data.booking.international ? `<div id="passport-choice" hidden><label for="host-passport">${strings.passport}</label>
       <select id="host-passport"><option value="none">${strings.none}</option><option value="onsite">${strings.onsite}</option>
       <option value="online">${strings.online}</option></select></div>` : ''}
     <button id="send-reply" class="primary" type="submit">${strings.send}</button></form></section>`;
+}
+
+function statusSteps(data, strings) {
+  const terminal = ['confirmed', 'missing', 'unavailable'].includes(data.status);
+  const requestSent = ['sent', 'demo_sent'].includes(data.delivery) || terminal || data.status === 'replied';
+  const replyReceived = Boolean(data.reply_at);
+  const steps = [
+    {label: strings.stepBooking, done: true},
+    {label: strings.stepRequest, done: requestSent},
+    {label: strings.stepReply, done: replyReceived},
+    {label: strings.stepResult, done: terminal},
+  ];
+  const active = terminal ? -1 : !requestSent ? 1 : !replyReceived ? 2 : 3;
+  return `<ol class="status-steps" aria-label="${strings.stepLabel}">${steps.map((step, index) =>
+    `<li class="${step.done ? 'done' : index === active ? 'active' : ''}" ${index === active ? 'aria-current="step"' : ''}><span>${step.done ? '✓' : index + 1}</span><strong>${step.label}</strong></li>`
+  ).join('')}</ol>`;
 }
 
 function passportCard(data, strings) {
@@ -235,18 +321,21 @@ function render(data) {
   document.documentElement.lang = lang;
   if (role === 'host') byId('role-label').textContent = strings.host;
   const replyDate = data.reply_at && new Date(data.reply_at).toLocaleString(lang, {dateStyle: 'medium', timeStyle: 'short'});
-  const awaitingSend = role === 'traveler' && data.status === 'pending' && ['queued', 'sending', 'unknown'].includes(data.delivery);
-  const label = awaitingSend ? (data.delivery === 'unknown' ? '발송 결과 미확인' : '메일 전송 중') : strings[data.status];
+  const awaitingSend = role === 'traveler' && data.status === 'pending' && ['queued', 'sending', 'sent', 'unknown'].includes(data.delivery);
+  const deliveryLabels = {queued: '확인 요청 메일 발송 대기', sending: '확인 요청 메일 전송 중', sent: '숙소 예약 확인 답변 대기', unknown: '메일 발송 결과 미확인'};
+  const label = awaitingSend ? deliveryLabels[data.delivery] : strings[data.status];
   const intro = role === 'host' && data.status === 'pending' ? strings.intro
     : replyDate ? `${strings.reply} · ${escape(replyDate)}`
-    : awaitingSend ? '숙소에 보낼 확인 메일의 전송 상태를 확인하고 있어요.' : '숙소 담당자의 회신을 기다리고 있어요.';
+    : awaitingSend ? (data.delivery_explainer || '숙소에 보낼 확인 메일의 전송 상태를 확인하고 있어요.')
+    : data.confirmation || '숙소 담당자의 회신을 기다리고 있어요.';
   byId('detail').innerHTML = `<section class="card">
     <span class="status ${data.status}" role="status">${label}</span>
     <h1>${escape(b.property_name)}</h1>
     <p class="intro">${intro}</p>
     ${data.demo ? `<p class="notice">${strings.demo}</p>` : ''}
     <dl class="facts">${fact(strings.guest, b.guest)}${fact(strings.reference, b.reference)}${fact(strings.date, b.check_in)}${fact(strings.arrival, b.arrival || strings.unspecified)}</dl>
-    ${data.reason ? `<p class="notice">${escape(data.reason)}</p>` : ''}
+    ${role === 'traveler' ? statusSteps(data, strings) : ''}
+    ${data.reason ? `<section class="reply-evidence"><h2>숙소 답변 내용</h2><p>${escape(data.reason)}</p>${replyDate ? `<small>회신 시각 · ${escape(replyDate)}</small>` : ''}</section>` : ''}
     ${role === 'traveler' && data.notification === 'sent' ? '<p class="notice">회신 알림 이메일을 보냈어요.</p>' : ''}
   </section>${role === 'traveler' ? travelerActions(data) : hostForm(data, strings)}${passportCard(data, strings)}`;
 
@@ -254,7 +343,13 @@ function render(data) {
   outcome?.addEventListener('change', () => {
     const passportChoice = byId('passport-choice');
     if (passportChoice) passportChoice.hidden = outcome.value !== 'confirmed';
-    byId('host-note').required = outcome.value === 'replied';
+    byId('host-note').required = ['confirmed', 'missing', 'unavailable'].includes(outcome.value);
+    const reference = b.hotel_reference || b.reference;
+    byId('host-note').placeholder = outcome.value === 'confirmed'
+      ? strings.confirmedHint.replaceAll('{reference}', reference).replaceAll('{date}', b.check_in)
+      : outcome.value === 'missing' ? strings.missingHint
+      : outcome.value === 'unavailable' ? strings.unavailableHint
+      : strings.replyHint;
   });
   byId('host-form')?.addEventListener('submit', event => {
     event.preventDefault();
@@ -262,6 +357,7 @@ function render(data) {
       passport: outcome.value === 'confirmed' ? (byId('host-passport')?.value ?? 'none') : 'none'}));
   });
   byId('passport-step')?.addEventListener('click', event => mutate(event.currentTarget, `${endpoint}/passport`, {method: 'POST'}));
+  byId('precheckin-complete')?.addEventListener('click', event => mutate(event.currentTarget, `/api/traveler/${encodeURIComponent(token)}/precheckin-complete`, {method: 'POST'}));
 }
 
 async function mutate(button, url, options) {
