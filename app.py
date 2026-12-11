@@ -18,6 +18,7 @@ from pydantic import BaseModel, Field, ValidationError
 from starlette.applications import Starlette
 from starlette.concurrency import run_in_threadpool
 from starlette.middleware.base import BaseHTTPMiddleware
+from starlette.middleware.cors import CORSMiddleware
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 from starlette.responses import FileResponse, JSONResponse
 from starlette.routing import Route
@@ -37,6 +38,8 @@ if origin.scheme not in ('http', 'https') or not origin.hostname or origin.path 
 HOSTNAME = origin.hostname
 SEND_TOKEN = os.getenv('CHECKIN_SEND_TOKEN', '')
 JUDGE_ONLY = os.getenv('CHECKIN_JUDGE_ONLY') == '1'
+ALLOWED_ORIGINS = list({ORIGIN, *(item.strip().rstrip('/') for item in os.getenv('CHECKIN_ALLOWED_ORIGINS', '').split(',') if item.strip())})
+ALLOWED_HOSTS = list({HOSTNAME, '127.0.0.1', 'localhost', *[item.strip() for item in os.getenv('CHECKIN_ALLOWED_HOSTS', '').split(',') if item.strip()]})
 if LOCAL_MAIL_TEST and HOSTNAME != '127.0.0.1' and not (JUDGE_ONLY and origin.scheme == 'https'):
     raise ValueError('테스트 메일 화면은 로컬 주소에서만 제공해요.')
 if JUDGE_ONLY and not (LOCAL_MAIL_TEST and MAIL_READY and IMAP_READY and IMPORT_MAILBOX):
@@ -47,8 +50,8 @@ store = Store(os.getenv('CHECKIN_DB', ROOT / 'checkin.sqlite3'))
 mcp = FastMCP('체크인 안심비서', stateless_http=True, json_response=True,
               transport_security=TransportSecuritySettings(
                   enable_dns_rebinding_protection=True,
-                  allowed_hosts=list({origin.netloc, f'{HOSTNAME}:*', HOSTNAME}),
-                  allowed_origins=[ORIGIN],
+                  allowed_hosts=list({origin.netloc, f'{HOSTNAME}:*', HOSTNAME, '127.0.0.1:*', 'localhost:*'}),
+                  allowed_origins=ALLOWED_ORIGINS,
               ))
 
 
@@ -60,12 +63,16 @@ class TravelerState(BaseModel):
     passport: Literal['none', 'onsite', 'online', 'submitted', 'received']
     demo: bool
     traveler_url: str
-    host_url: str
+    host_url: str | None = None
     request_message: str
     follow_up: str | None = None
     delivery: str
     notification: str
     property_email: str
+    reply_precheckin_url: str | None = None
+    precheckin_completed_at: str | None = None
+    confirmation: str
+    delivery_explainer: str
 
 
 def approved_delivery(delivery, demo, request):
@@ -84,7 +91,8 @@ def approved_delivery(delivery, demo, request):
 
 
 def has_mail_access(request):
-    supplied = request.headers.get('authorization', '').removeprefix('Bearer ')
+    match = re.fullmatch(r'Bearer\s+([^\s]+)', request.headers.get('authorization', ''), re.I)
+    supplied = match.group(1) if match else ''
     return bool(SEND_TOKEN and hmac.compare_digest(supplied.encode(), SEND_TOKEN.encode()))
 
 
@@ -95,18 +103,19 @@ def require_judge_mode():
 
 if JUDGE_ONLY:
     @mcp.tool()
-    def start_judge_trial() -> dict[str, str]:
+    async def start_judge_trial() -> dict[str, str]:
         """격리된 메일함으로 이번 심사 세션의 가상 예약확인 메일을 보내고 체험 토큰을 반환한다."""
         token = secrets.token_urlsafe(24)
         reservation_text = sample_text().replace('DEMO-KYOTO-2048', f'JUDGE-{token[:12]}')
         booking = reservation_from_text(reservation_text)
-        store.register_judge_trial(token, booking_key(booking['property_name'], booking['reference'], booking['check_in']))
+        store.register_judge_trial(token, booking_key(booking['property_name'], booking['reference'], booking['check_in']),
+                                   int(os.getenv('CHECKIN_JUDGE_MAX_TRIALS', '100')))
         message = EmailMessage()
         message['From'] = 'booking@checkin.test'
         message['To'] = 'agent@checkin.test'
         message['Subject'] = '심사용 일본 숙소 예약확인서'
         message.set_content(reservation_text)
-        send(message)
+        await run_in_threadpool(send, message)
         return {'trial_token': token, 'stage': 'booking_mail_sent'}
 
     @mcp.tool()
@@ -117,8 +126,8 @@ if JUDGE_ONLY:
             await run_in_threadpool(collect_replies, store)
             trial = store.judge_trial(trial_token)
         if trial['traveler']:
-            result = view(store.read(trial['traveler'], 'traveler'), 'traveler', ORIGIN)
-            for key in ('host_url', 'request_message', 'follow_up'):
+            result = view(store.read(trial['traveler'], 'traveler'), 'traveler', ORIGIN, include_demo_host_link=False)
+            for key in ('host_url', 'traveler_url', 'request_message', 'follow_up'):
                 if key != 'follow_up' or result['status'] == 'pending':
                     result.pop(key, None)
             return {'stage': 'checkin_requested', **result}
@@ -127,16 +136,20 @@ if JUDGE_ONLY:
         return {'stage': 'booking_mail_pending'}
 
     @mcp.tool()
-    def send_judge_confirmation(trial_token: str) -> dict[str, str]:
+    async def send_judge_confirmation(trial_token: str) -> dict[str, str]:
         """심사위원이 발송을 승인하면 테스트 숙소에 예약 확인 메일을 한 번 전송한다."""
         row = store.dispatch_judge_trial(trial_token)
         if row['delivery'] == 'queued':
-            send_next(store, ORIGIN, 'delivery')
-        row = store.read(row['traveler'], 'traveler')
+            await run_in_threadpool(send_next, store, ORIGIN, 'delivery', row['traveler'])
+        for _ in range(40):
+            row = store.read(row['traveler'], 'traveler')
+            if row['delivery'] in ('sent', 'unknown'):
+                break
+            await asyncio.sleep(0.15)
         return {'delivery': row['delivery'], 'traveler_url': f"{ORIGIN}/check/{row['traveler']}"}
 
     @mcp.tool()
-    def reply_as_test_hotel(trial_token: str, outcome: Literal['replied', 'confirmed', 'missing']) -> dict[str, str]:
+    async def reply_as_test_hotel(trial_token: str, outcome: Literal['replied', 'confirmed', 'missing', 'unavailable']) -> dict[str, str]:
         """심사위원이 고른 일반 회신·입실 가능·예약 누락을 테스트 숙소의 답장 메일로 전송한다."""
         trial = store.judge_trial(trial_token)
         if not trial['traveler']:
@@ -148,39 +161,43 @@ if JUDGE_ONLY:
         message['From'] = 'hotel@checkin.test'
         message['To'] = 'agent@checkin.test'
         message['Subject'] = 'Re: 宿泊予約の確認のお願い'
-        message['In-Reply-To'] = confirmation_message_id(row['host'])
+        message['In-Reply-To'] = confirmation_message_id(row['mail_ref'])
         if outcome == 'confirmed':
             booking = Reservation.model_validate_json(row['booking'])
             reference = booking.hotel_reference or booking.reference
-            reply_text = f'予約確認完了\n予約番号: {reference}\nチェックイン: {booking.check_in.isoformat()}'
+            reply_text = f'予約確認完了\n予約番号: {reference}\nチェックイン: {booking.check_in.isoformat()}\n23:00の到着を承知しました。'
         else:
             reply_text = {'replied': '確認してからご連絡します。',
-                          'missing': '予約が見つかりません。'}[outcome]
+                          'missing': '予約が見つかりません。',
+                          'unavailable': '予約は確認しましたが、23:00のチェックインには対応できません。'}[outcome]
         message.set_content(reply_text)
-        send(message)
-        collect_replies(store)
-        send_next(store, ORIGIN, 'notification')
+        await run_in_threadpool(send, message)
+        await run_in_threadpool(collect_replies, store)
+        await run_in_threadpool(send_next, store, ORIGIN, 'notification', row['traveler'])
         updated = store.read(row['traveler'], 'traveler')
         return {'status': view(updated, 'traveler')['status'], 'notification': updated['notification']}
 
 
-@mcp.tool()
-def get_demo_reservation() -> str:
-    """시연용 가상 여행 예약확인서. 실명이나 실제 여권 정보가 없다."""
-    return sample_text()
+if not JUDGE_ONLY:
+    @mcp.tool()
+    def get_demo_reservation() -> str:
+        """시연용 가상 여행 예약확인서. 실명이나 실제 여권 정보가 없다."""
+        return sample_text()
 
 
-@mcp.tool(structured_output=True)
-def create_checkin_request(booking: Reservation, demo: bool = False, delivery: Delivery | None = None) -> TravelerState:
-    """여행객의 승인 후 숙소에 확인 요청을 보낸다. 실제 발송에는 숙소 이메일 및 인증된 MCP 연결이 필요하다. 시연은 가상 발송을 기록한다."""
-    checked = approved_delivery(delivery, demo, mcp.get_context().request_context.request)
-    return TravelerState.model_validate(view(store.create(booking, demo, checked), 'traveler', ORIGIN))
+    @mcp.tool(structured_output=True)
+    def create_checkin_request(booking: Reservation, demo: bool = False, delivery: Delivery | None = None) -> TravelerState:
+        """여행객의 승인 후 숙소에 확인 요청을 보낸다. 실제 발송에는 숙소 이메일 및 인증된 MCP 연결이 필요하다. 시연은 가상 발송을 기록한다."""
+        checked = approved_delivery(delivery, demo, mcp.get_context().request_context.request)
+        return TravelerState.model_validate(view(store.create(booking, demo, checked), 'traveler', ORIGIN,
+                                                  include_demo_host_link=False))
 
 
-@mcp.tool(structured_output=True)
-def check_request_status(traveler_token: str) -> TravelerState:
-    """여행객 상태 링크의 마지막 토큰으로 숙소 회신, 여권 접수 상태, 필요 시 후속 문의 초안을 읽는다."""
-    return TravelerState.model_validate(view(store.read(traveler_token, 'traveler'), 'traveler', ORIGIN))
+    @mcp.tool(structured_output=True)
+    def check_request_status(traveler_token: str) -> TravelerState:
+        """여행객 상태 링크의 마지막 토큰으로 숙소 회신, 사전 체크인 링크와 요청 상태를 읽는다."""
+        return TravelerState.model_validate(view(store.read(traveler_token, 'traveler'), 'traveler', ORIGIN,
+                                                  include_demo_host_link=False))
 
 
 class CreateRequest(BaseModel):
@@ -208,6 +225,10 @@ async def page(request):
     return FileResponse(ROOT / 'static' / 'index.html')
 
 
+async def healthz(request):
+    return JSONResponse({'status': 'ok'})
+
+
 async def sample(request):
     return JSONResponse({'text': sample_text()})
 
@@ -221,6 +242,8 @@ async def capabilities(request):
 
 
 async def imported(request):
+    if JUDGE_ONLY:
+        raise PermissionError('심사 모드에서는 예약 메일 가져오기를 사용할 수 없어요.')
     if not has_mail_access(request):
         raise PermissionError('메일함 연결 코드를 확인해 주세요.')
     bookings = []
@@ -234,6 +257,8 @@ async def imported(request):
 
 
 async def parse(request):
+    if JUDGE_ONLY:
+        raise PermissionError('심사 모드에서는 전용 체험 도구만 사용할 수 있어요.')
     content_type = request.headers.get('content-type', '').split(';')[0]
     is_pdf = content_type == 'application/pdf'
     is_eml = content_type == 'message/rfc822'
@@ -250,7 +275,9 @@ async def parse(request):
 
 
 async def create(request):
-    data = CreateRequest.model_validate_json(await payload(request, 4096))
+    if JUDGE_ONLY:
+        raise PermissionError('심사 모드에서는 전용 체험 도구만 사용할 수 있어요.')
+    data = CreateRequest.model_validate_json(await payload(request, 16_384))
     delivery = approved_delivery(data.delivery, data.demo, request)
     row = store.create(data.booking, data.demo, delivery)
     return JSONResponse(view(row, 'traveler', ORIGIN), status_code=201)
@@ -269,6 +296,8 @@ async def status(request):
 
 
 async def reply(request):
+    if JUDGE_ONLY:
+        raise PermissionError('심사 모드에서는 전용 체험 도구만 사용할 수 있어요.')
     data = HostReply.model_validate_json(await payload(request, 4096))
     if data.status == 'replied' and not data.reason.strip():
         raise ValueError('회신 내용을 입력해 주세요.')
@@ -277,11 +306,15 @@ async def reply(request):
 
 
 async def passport(request):
+    if JUDGE_ONLY:
+        raise PermissionError('심사 모드에서는 전용 체험 도구만 사용할 수 있어요.')
     role, token = await request_state(request)
     return JSONResponse(view(store.passport_step(token, role), role, ORIGIN))
 
 
 async def precheckin_complete(request):
+    if JUDGE_ONLY:
+        raise PermissionError('심사 모드에서는 심사 체험 상태를 변경할 수 없어요.')
     role, token = await request_state(request)
     if role != 'traveler':
         raise PermissionError('여행객 상태 링크에서만 등록 완료를 표시할 수 있어요.')
@@ -298,7 +331,7 @@ async def safe_errors(request, error):
 class PrivacyHeaders(BaseHTTPMiddleware):
     async def dispatch(self, request, call_next):
         source = request.headers.get('origin')
-        if request.method == 'POST' and source and source != ORIGIN:
+        if request.method == 'POST' and source and source.rstrip('/') not in ALLOWED_ORIGINS:
             return JSONResponse({'error': '요청 출처를 확인해 주세요.'}, 403)
         response = await call_next(request)
         response.headers['Cache-Control'] = 'no-store'
@@ -315,15 +348,15 @@ async def mail_worker():
     loop = asyncio.get_running_loop()
     next_collection = 0
     while True:
-        if MAIL_READY and (SEND_TOKEN or JUDGE_ONLY):
-            await run_in_threadpool(send_next, store, ORIGIN, 'delivery')
-            await run_in_threadpool(send_next, store, ORIGIN, 'notification')
-        if IMAP_READY and loop.time() >= next_collection:
-            next_collection = loop.time() + 15
-            try:
+        try:
+            if MAIL_READY and (SEND_TOKEN or JUDGE_ONLY):
+                await run_in_threadpool(send_next, store, ORIGIN, 'delivery')
+                await run_in_threadpool(send_next, store, ORIGIN, 'notification')
+            if IMAP_READY and loop.time() >= next_collection:
+                next_collection = loop.time() + 15
                 await run_in_threadpool(collect_replies, store)
-            except (OSError, imaplib.IMAP4.error) as error:
-                log.warning('Could not collect mail replies (%s)', type(error).__name__)
+        except Exception as error:
+            log.exception('Mail worker iteration failed (%s)', type(error).__name__)
         await asyncio.sleep(2)
 
 
@@ -342,6 +375,7 @@ async def lifespan(app):
 
 
 app = Starlette(routes=[
+    Route('/healthz', healthz),
     Route('/', page), Route('/check/{token}', page), Route('/host/{token}', page),
     Route('/api/sample', sample), Route('/api/capabilities', capabilities), Route('/api/imported', imported),
     Route('/api/parse', parse, methods=['POST']),
@@ -357,4 +391,6 @@ app = Starlette(routes=[
 })
 app.mount('/static', StaticFiles(directory=ROOT / 'static'))
 app.add_middleware(PrivacyHeaders)
-app.add_middleware(TrustedHostMiddleware, allowed_hosts=[HOSTNAME])
+app.add_middleware(CORSMiddleware, allow_origins=ALLOWED_ORIGINS, allow_methods=['GET', 'POST', 'OPTIONS'],
+                   allow_headers=['Authorization', 'Content-Type'], allow_credentials=False)
+app.add_middleware(TrustedHostMiddleware, allowed_hosts=ALLOWED_HOSTS)

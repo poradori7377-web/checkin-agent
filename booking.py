@@ -52,7 +52,9 @@ class Delivery(BaseModel):
 SAMPLE_TEXT = '''숙소: 하버 교토 호텔
 투숙객: 김하늘
 예약번호: DEMO-KYOTO-2048
+숙소 확인번호: KYOTO-2048
 체크인: {date}
+체크아웃: {check_out}
 도착 예정: 23:00
 문의 언어: 일본어
 해외 숙소: 예'''
@@ -60,7 +62,7 @@ SAMPLE_TEXT = '''숙소: 하버 교토 호텔
 
 def sample_text():
     today = datetime.now(timezone(timedelta(hours=9))).date()
-    return SAMPLE_TEXT.format(date=today + timedelta(days=2))
+    return SAMPLE_TEXT.format(date=today + timedelta(days=2), check_out=today + timedelta(days=5))
 
 
 FIELD_LABELS = {
@@ -69,7 +71,7 @@ FIELD_LABELS = {
     'reference': r'예약\s*(?:번호|ID)|(?:booking|reservation)\s*(?:reference|number|ID|no\.?)|予約番号',
     'check_in': r'체크\s*인(?:\s*날짜)?|check[ -]?in(?: date)?|チェックイン(?:日)?',
     'check_out': r'체크\s*아웃(?:\s*날짜)?|check[ -]?out(?: date)?|チェックアウト(?:日)?',
-    'hotel_reference': r'숙소\s*확정\s*번호|hotel confirmation (?:number|no\.?|reference)|宿泊施設確認番号',
+    'hotel_reference': r'숙소\s*(?:확정|확인)\s*번호|hotel confirmation (?:number|no\.?|reference)|宿泊施設確認番号',
     'arrival': r'도착\s*예정(?:\s*시각)?|arrival(?: time)?|到着予定(?:時刻)?',
     'language': r'문의\s*언어|language|言語',
     'international': r'해외\s*숙소|international',
@@ -90,8 +92,16 @@ def extract(text):
         if value:
             values[field] = value
 
-    match = re.search(r'\b(\d{1,2}):(\d{2})\b', values.get('arrival', ''))
-    values['arrival'] = f'{int(match[1]):02d}:{match[2]}' if match and int(match[1]) < 24 and int(match[2]) < 60 else ''
+    arrival_text = values.get('arrival', '')
+    match = re.search(r'\b(\d{1,2}):(\d{2})\s*(AM|PM)?\b', arrival_text, re.I)
+    if match and int(match[1]) < 24 and int(match[2]) < 60:
+        hour = int(match[1])
+        if match[3]:
+            hour = hour % 12 + (12 if match[3].upper() == 'PM' else 0)
+        values['arrival'] = f'{hour:02d}:{match[2]}'
+    else:
+        hour = re.search(r'(\d{1,2})\s*時', arrival_text)
+        values['arrival'] = f'{int(hour[1]):02d}:00' if hour and int(hour[1]) < 24 else ''
     found_language = values.get('language', '').lower()
     values['language'] = {'일본어': 'ja', '日本語': 'ja', 'japanese': 'ja', 'ja': 'ja',
                           '영어': 'en', 'english': 'en', 'en': 'en'}.get(found_language, 'ko')
@@ -106,13 +116,27 @@ def extract(text):
 
 
 def read_date(value):
-    match = re.search(r'(\d{4})\D{1,3}(\d{1,2})\D{1,3}(\d{1,2})(?!\d)', value)
-    if match:
-        try:
-            return date(*(int(part) for part in match.groups())).isoformat()
-        except ValueError:
-            return None
-    return None
+    value = value.strip()
+    match = re.search(r'(\d{4})\D{1,6}(\d{1,2})\D{1,6}(\d{1,2})(?!\d)', value)
+    parts = match.groups() if match else None
+    if not parts:
+        match = re.search(r'(\d{1,2})[./-](\d{1,2})[./-](\d{4})', value)
+        parts = (match[3], match[1], match[2]) if match else None
+    if not parts:
+        months = {'january':1,'jan':1,'february':2,'feb':2,'march':3,'mar':3,'april':4,'apr':4,
+                  'may':5,'june':6,'jun':6,'july':7,'jul':7,'august':8,'aug':8,'september':9,'sep':9,
+                  'october':10,'oct':10,'november':11,'nov':11,'december':12,'dec':12}
+        english = re.search(r'([A-Za-z]+)\s+(\d{1,2})(?:st|nd|rd|th)?[,]?\s+(\d{4})', value)
+        japanese = re.search(r'(\d{4})年\s*(\d{1,2})月\s*(\d{1,2})日?', value)
+        korean = re.search(r'(\d{4})년\s*(\d{1,2})월\s*(\d{1,2})일', value)
+        if english and english[1].lower() in months:
+            parts = (english[3], months[english[1].lower()], english[2])
+        elif japanese or korean:
+            parts = (japanese or korean).groups()
+    try:
+        return date(*(int(part) for part in parts)).isoformat() if parts else None
+    except ValueError:
+        return None
 
 
 def pdf_text(content):
@@ -120,7 +144,7 @@ def pdf_text(content):
         document = PdfReader(io.BytesIO(content))
         if document.is_encrypted or len(document.pages) > 10:
             raise ValueError('암호가 없고 10쪽 이하인 PDF를 사용해 주세요.')
-        text = '\n'.join(page.extract_text() for page in document.pages).strip()
+        text = '\n'.join(page.extract_text() or '' for page in document.pages).strip()
     except ValueError:
         raise
     except Exception as error:
@@ -135,6 +159,8 @@ class Store:
         self.path = Path(db_path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with self.connect() as connection:
+            connection.execute('PRAGMA journal_mode=WAL')
+            connection.execute('PRAGMA busy_timeout=5000')
             connection.execute('''CREATE TABLE IF NOT EXISTS requests (
                 traveler TEXT PRIMARY KEY, host TEXT UNIQUE NOT NULL, booking TEXT NOT NULL,
                 demo INTEGER NOT NULL, created_at TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending',
@@ -145,9 +171,14 @@ class Store:
             for column, default in {
                 'property_email': '', 'traveler_email': '', 'delivery': 'manual', 'notification': 'none',
                 'email_reply': '', 'precheckin_completed_at': '',
+                'mail_ref': '', 'reply_precheckin_url': '',
+                'delivery_version': '0', 'notification_version': '0',
             }.items():
                 if column not in columns:
                     connection.execute(f"ALTER TABLE requests ADD COLUMN {column} TEXT NOT NULL DEFAULT '{default}'")
+            for row in connection.execute("SELECT traveler FROM requests WHERE mail_ref='' ").fetchall():
+                connection.execute('UPDATE requests SET mail_ref=? WHERE traveler=?',
+                                   (secrets.token_urlsafe(24), row['traveler']))
             connection.execute('''CREATE TABLE IF NOT EXISTS imported_reservations (
                 dedupe TEXT PRIMARY KEY, booking TEXT NOT NULL, imported_at TEXT NOT NULL,
                 traveler TEXT NOT NULL DEFAULT ''
@@ -165,6 +196,7 @@ class Store:
     @contextmanager
     def connect(self):
         connection = sqlite3.connect(self.path, timeout=5)
+        connection.execute('PRAGMA busy_timeout=5000')
         connection.row_factory = sqlite3.Row
         try:
             with connection:
@@ -177,8 +209,8 @@ class Store:
         traveler, host = (secrets.token_urlsafe(24) for _ in range(2))
         state = 'demo_sent' if demo else 'queued' if delivery.property_email else 'manual'
         with self.connect() as connection:
-            connection.execute('''INSERT INTO requests(traveler, host, booking, demo, created_at, property_email, traveler_email, delivery)
-                               VALUES (?, ?, ?, ?, ?, ?, ?, ?)''', (traveler, host, booking.model_dump_json(), demo,
+            connection.execute('''INSERT INTO requests(traveler, host, mail_ref, booking, demo, created_at, property_email, traveler_email, delivery)
+                               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)''', (traveler, host, secrets.token_urlsafe(24), booking.model_dump_json(), demo,
                                now(), delivery.property_email, delivery.traveler_email, state))
         return self.read(traveler, 'traveler')
 
@@ -193,14 +225,21 @@ class Store:
             inserted = connection.execute('''INSERT OR IGNORE INTO imported_reservations(dedupe, booking, imported_at, traveler)
                 VALUES (?, ?, ?, ?)''', (dedupe, booking_json, now(), traveler)).rowcount
             if inserted and property_email:
-                connection.execute('''INSERT INTO requests(traveler, host, booking, demo, created_at, property_email, traveler_email, delivery)
-                    VALUES (?, ?, ?, 0, ?, ?, ?, 'queued')''',
-                    (traveler, host, booking.model_dump_json(), now(), delivery.property_email, delivery.traveler_email))
+                connection.execute('''INSERT INTO requests(traveler, host, mail_ref, booking, demo, created_at, property_email, traveler_email, delivery)
+                    VALUES (?, ?, ?, ?, 0, ?, ?, ?, 'queued')''',
+                    (traveler, host, secrets.token_urlsafe(24), booking.model_dump_json(), now(), delivery.property_email, delivery.traveler_email))
         return bool(inserted)
 
-    def register_judge_trial(self, trial_token, dedupe):
+    def register_judge_trial(self, trial_token, dedupe, max_trials=100):
         with self.connect() as connection:
+            connection.execute('BEGIN IMMEDIATE')
+            if connection.execute('SELECT COUNT(*) FROM judge_trials').fetchone()[0] >= max_trials:
+                raise PermissionError('심사용 체험 횟수 한도에 도달했어요.')
             connection.execute('INSERT INTO judge_trials(token, dedupe) VALUES (?, ?)', (trial_token, dedupe))
+
+    def judge_trial_count(self):
+        with self.connect() as connection:
+            return connection.execute('SELECT COUNT(*) FROM judge_trials').fetchone()[0]
 
     def judge_trial(self, trial_token):
         with self.connect() as connection:
@@ -223,9 +262,9 @@ class Store:
             updated = connection.execute('UPDATE judge_trials SET traveler=? WHERE token=? AND traveler IS NULL',
                                          (traveler, trial_token)).rowcount
             if updated:
-                connection.execute('''INSERT INTO requests(traveler, host, booking, demo, created_at, property_email, traveler_email, delivery)
-                    VALUES (?, ?, ?, 0, ?, 'hotel@checkin.test', 'guest@checkin.test', 'queued')''',
-                    (traveler, host, reservation.model_dump_json(), now()))
+                connection.execute('''INSERT INTO requests(traveler, host, mail_ref, booking, demo, created_at, property_email, traveler_email, delivery)
+                    VALUES (?, ?, ?, ?, 0, ?, 'hotel@checkin.test', 'guest@checkin.test', 'queued')''',
+                    (traveler, host, secrets.token_urlsafe(24), reservation.model_dump_json(), now()))
         return self.read(self.judge_trial(trial_token)['traveler'], 'traveler')
 
     def imported_reservations(self):
@@ -239,7 +278,8 @@ class Store:
             automation = None
             if traveler:
                 state = self.read(traveler, 'traveler')
-                automation = {'status': state['status'], 'delivery': state['delivery'], 'traveler_token': traveler}
+                public_state = view(state, 'traveler')
+                automation = {'status': public_state['status'], 'delivery': state['delivery'], 'traveler_token': traveler}
             result.append({'booking': booking, 'automation': automation})
         return result
 
@@ -277,29 +317,37 @@ class Store:
         with self.connect() as connection:
             updated = connection.execute('''UPDATE requests SET status=?, reason=?, passport=?, replied_at=?,
                                           email_reply=?,
-                                          notification=CASE WHEN traveler_email<>'' AND demo=0 THEN 'queued' ELSE 'none' END
+                                          notification=CASE WHEN traveler_email<>'' AND demo=0 THEN 'queued' ELSE 'none' END,
+                                          notification_version=notification_version+1,
+                                          reply_precheckin_url=CASE WHEN ?<>'' THEN ? ELSE reply_precheckin_url END
                                           WHERE host=? AND status='pending' AND (?=0 OR email_reply<>?)''',
                                          ('pending' if reply_only else status, reason, passport, now(),
-                                          reason if reply_only else '', token, reply_only, reason)).rowcount
+                                          reason if reply_only else '', first_https_url(reason), first_https_url(reason),
+                                          token, reply_only, reason)).rowcount
         if not updated:
             raise RuntimeError('이 요청에는 이미 답변이 등록됐어요.')
         return self.read(token, 'host')
 
-    def claim_mail(self, column):
+    def claim_mail(self, column, traveler=None):
         if column not in ('delivery', 'notification'):
             raise ValueError('지원하지 않는 발송 유형이에요.')
         with self.connect() as connection:
             row = connection.execute(f'''UPDATE requests SET {column}='sending' WHERE traveler=(
-                SELECT traveler FROM requests WHERE {column}='queued' ORDER BY created_at LIMIT 1
-            ) RETURNING *''').fetchone()
+                SELECT traveler FROM requests WHERE {column}='queued' AND (? IS NULL OR traveler=?) ORDER BY created_at LIMIT 1
+            ) AND {column}='queued' RETURNING *''', (traveler, traveler)).fetchone()
         return dict(row) if row else None
 
-    def complete_mail(self, traveler, column, success):
+    def complete_mail(self, traveler, column, success, version=None):
         if column not in ('delivery', 'notification'):
             raise ValueError('지원하지 않는 발송 유형이에요.')
         with self.connect() as connection:
-            connection.execute(f"UPDATE requests SET {column}=? WHERE traveler=? AND {column}='sending'",
-                               ('sent' if success else 'unknown', traveler))
+            version_column = f'{column}_version'
+            if version is None:
+                connection.execute(f"UPDATE requests SET {column}=? WHERE traveler=? AND {column}='sending'",
+                                   ('sent' if success else 'unknown', traveler))
+            else:
+                connection.execute(f"UPDATE requests SET {column}=? WHERE traveler=? AND {column}='sending' AND {version_column}=?",
+                                   ('sent' if success else 'unknown', traveler, version))
 
     def recover_interrupted_mail(self):
         with self.connect() as connection:
@@ -315,11 +363,14 @@ class Store:
                 return False
             if status == 'confirmed' and not has_confirmation_evidence(current['booking'], message):
                 status = 'pending'
+            url = first_https_url(message)
             return bool(connection.execute('''UPDATE requests SET status=?, reason=?, email_reply=?, replied_at=?,
-                notification=CASE WHEN traveler_email<>'' THEN 'queued' ELSE 'none' END
+                notification=CASE WHEN traveler_email<>'' THEN 'queued' ELSE 'none' END,
+                notification_version=notification_version+1,
+                reply_precheckin_url=CASE WHEN ?<>'' THEN ? ELSE reply_precheckin_url END
                 WHERE host=? AND lower(property_email)=lower(?) AND demo=0 AND status='pending'
                 AND delivery IN ('sending', 'sent', 'unknown') AND email_reply<>?''',
-                (status, message, message, now(), host, sender, message)).rowcount)
+                (status, message, message, now(), url, url, host, sender, message)).rowcount)
 
     def passport_step(self, token, role):
         row = self.read(token, role)
@@ -341,7 +392,7 @@ class Store:
     def complete_precheckin(self, token):
         row = self.read(token, 'traveler')
         booking = Reservation.model_validate_json(row['booking'])
-        if not booking.precheckin_url and not first_https_url(row['email_reply']):
+        if not booking.precheckin_url and not row['reply_precheckin_url']:
             raise RuntimeError('예약에 숙소 사전 체크인 링크가 등록되어 있지 않아요.')
         with self.connect() as connection:
             connection.execute("UPDATE requests SET precheckin_completed_at=? WHERE traveler=? AND precheckin_completed_at=''",
@@ -357,7 +408,10 @@ def has_confirmation_evidence(booking_json, message):
     booking = Reservation.model_validate_json(booking_json)
     text = message.casefold()
     references = [value.casefold() for value in (booking.reference, booking.hotel_reference) if value]
-    return any(reference in text for reference in references) and booking.check_in.isoformat() in text
+    date_patterns = re.findall(r'\d{4}[-/.年]\s*\d{1,2}[-/.月]\s*\d{1,2}日?|\d{1,2}[./-]\d{1,2}[./-]\d{4}|[A-Za-z]+\s+\d{1,2}(?:st|nd|rd|th)?[,]?\s+\d{4}', message)
+    date_patterns.extend(re.findall(r'\d{4}년\s*\d{1,2}월\s*\d{1,2}일', message))
+    dates = {read_date(value) for value in date_patterns}
+    return any(reference in text for reference in references) and booking.check_in.isoformat() in dates
 
 
 def request_message(booking, host_link):
@@ -393,7 +447,7 @@ def request_message(booking, host_link):
     return f'{message}\n\n{host_link}'
 
 
-def view(row, role, origin=''):
+def view(row, role, origin='', include_host_link=False, include_demo_host_link=True):
     booking = Reservation.model_validate_json(row['booking']).model_dump(mode='json')
     status = row['status']
     visible_status = 'replied' if status == 'pending' and row['email_reply'] else status
@@ -408,13 +462,17 @@ def view(row, role, origin=''):
     }[visible_status]
     if role == 'traveler':
         host_link = f"{origin}/host/{row['host']}"
-        result.update(traveler_url=f"{origin}/check/{row['traveler']}", host_url=host_link,
+        expose_host_link = include_host_link or (row['demo'] and include_demo_host_link)
+        result.update(traveler_url=f"{origin}/check/{row['traveler']}", host_url=host_link if expose_host_link else None,
                       delivery=row['delivery'], notification=row['notification'],
                       property_email=row['property_email'],
-                      request_message=request_message(booking, host_link))
+                      request_message=request_message(booking, host_link if expose_host_link else ''))
         result['precheckin_completed_at'] = row.get('precheckin_completed_at') or None
-        if not booking['precheckin_url'] and row['email_reply']:
-            result['reply_precheckin_url'] = first_https_url(row['email_reply'])
+        result['reply_precheckin_url'] = row.get('reply_precheckin_url') or None
+        if result['reply_precheckin_url']:
+            url_host = (urlsplit(result['reply_precheckin_url']).hostname or '').lower()
+            email_host = row['property_email'].rsplit('@', 1)[-1].lower() if '@' in row['property_email'] else ''
+            result['reply_precheckin_url_verified'] = bool(email_host and (url_host == email_host or url_host.endswith('.' + email_host)))
         result['delivery_explainer'] = {
             'demo_sent': '시연용 확인 요청을 기록했어요. 실제 숙소에는 전송되지 않았어요.',
             'queued': '확인 요청 메일을 발송 대기열에 넣었어요.',
@@ -424,7 +482,7 @@ def view(row, role, origin=''):
             'manual': '아래 문구를 숙소 또는 예약 플랫폼 메시지에 직접 보내 주세요.',
         }.get(row['delivery'], '')
         if visible_status == 'pending':
-            result['follow_up'] = request_message(booking, host_link)
+            result['follow_up'] = request_message(booking, host_link if expose_host_link else '')
         if status in ('missing', 'unavailable'):
             report = '예약을 찾을 수 없다고' if status == 'missing' else '입실이 어렵다고'
             detail = f"\n숙소 답변: {row['reason']}" if row['reason'] else ''

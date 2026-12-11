@@ -15,22 +15,22 @@ class MailText(HTMLParser):
     def __init__(self):
         super().__init__()
         self.fragments = []
-        self.skip = None
+        self.skip_tags = set()
 
     def handle_starttag(self, tag, attrs):
         if tag in ('style', 'script', 'head'):
-            self.skip = tag
-        elif tag in self.boundaries and not self.skip:
+            self.skip_tags.add(tag)
+        elif tag in self.boundaries and not self.skip_tags:
             self.fragments.append('\n')
 
     def handle_endtag(self, tag):
-        if self.skip == tag:
-            self.skip = None
-        elif tag in self.boundaries and not self.skip:
+        if tag in self.skip_tags:
+            self.skip_tags.remove(tag)
+        elif tag in self.boundaries and not self.skip_tags:
             self.fragments.append('\n')
 
     def handle_data(self, data):
-        if not self.skip:
+        if not self.skip_tags:
             self.fragments.append(data.replace('\n', ' '))
 
 
@@ -41,7 +41,12 @@ def reservation_from_text(text, subject=''):
     fields = extract('\n'.join(lines))
     trip = re.search(r'(.{2,100}?)\s+숙박\s*\(\s*체크인\s*[:：]\s*([^;]+);\s*체크아웃\s*[:：]\s*([^)]+)\)', '\n'.join(lines))
     if trip:
-        fields.update(property_name=trip[1].strip(), check_in=read_date(trip[2]), check_out=read_date(trip[3]))
+        trip_check_in, trip_check_out = read_date(trip[2]), read_date(trip[3])
+        fields.update(property_name=trip[1].strip())
+        if trip_check_in:
+            fields['check_in'] = trip_check_in
+        if trip_check_out:
+            fields['check_out'] = trip_check_out
     if not fields.get('property_name'):
         hotel = re.search(r'\[예약 확정 안내\]\s*(.+?)\s+예약이 확정되었습니다', subject)
         if hotel:
@@ -65,7 +70,7 @@ def reservation_from_text(text, subject=''):
                 continue
             if candidate:
                 fields[field] = candidate
-    if trip and re.search(r'일본|오사카|교토|도쿄|홋카이도|후쿠오카|JAPAN', fields['property_name'] + '\n' + '\n'.join(lines), re.I):
+    if re.search(r'일본|오사카|교토|도쿄|홋카이도|후쿠오카|JAPAN|JAPANESE', fields.get('property_name', '') + '\n' + '\n'.join(lines), re.I):
         fields.update(language='ja', international=True)
     return {key: value for key, value in fields.items() if value is not None}
 

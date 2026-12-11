@@ -4,6 +4,7 @@ import os
 import re
 import smtplib
 import ssl
+import threading
 from email import policy
 from email.message import EmailMessage
 from email.parser import BytesParser
@@ -27,14 +28,16 @@ IMAP_READY = bool(IMAP_HOST and IMAP_USER and IMAP_PASSWORD)
 if LOCAL_MAIL_TEST and (SMTP_HOST != '127.0.0.1' or IMAP_HOST != '127.0.0.1'):
     raise ValueError('테스트 메일은 로컬 메일 서버에서만 사용할 수 있어요.')
 
+imap_lock = threading.Lock()
+
 
 def test_email(address):
     return parseaddr(address)[1].lower().endswith('@checkin.test')
 
 
-def confirmation_message_id(host_token):
+def confirmation_message_id(mail_ref):
     domain = parseaddr(MAIL_FROM)[1].split('@')[-1]
-    return f'<checkin.{host_token}@{domain}>'
+    return f'<checkin.{mail_ref}@{domain}>'
 
 STATUS_LABELS = {'confirmed': '숙소 예약 확인 완료', 'missing': '숙소에서 예약을 찾지 못함',
                  'unavailable': '입실 어려움', 'replied': '답변 도착 · 예약 확인 미완료'}
@@ -76,21 +79,21 @@ def send(message):
         connection.send_message(message)
 
 
-def send_next(store, origin, kind):
-    row = store.claim_mail(kind)
+def send_next(store, origin, kind, traveler=None):
+    row = store.claim_mail(kind, traveler)
     if not row:
         return
-    data = view(row, 'traveler', origin)
-    booking = data['booking']
-    message = EmailMessage()
-    message['From'] = MAIL_FROM
     success = False
     try:
+        data = view(row, 'traveler', origin, include_host_link=True)
+        booking = data['booking']
+        message = EmailMessage()
+        message['From'] = MAIL_FROM
         if kind == 'delivery':
             language = booking['language']
             message['To'] = row['property_email']
             message['Subject'] = SUBJECT[language]
-            message['Message-ID'] = confirmation_message_id(row['host'])
+            message['Message-ID'] = confirmation_message_id(row['mail_ref'])
             if IMAP_READY:
                 message['Reply-To'] = os.getenv('CHECKIN_REPLY_TO', MAIL_FROM)
             prompt = f'\n\n{PROMPT[language]}' if IMAP_READY else ''
@@ -102,23 +105,27 @@ def send_next(store, origin, kind):
             message.set_content(f"{booking['property_name']}의 답변이 도착했어요.\n{label}\n\n{data['traveler_url']}")
         send(message)
         success = True
-    except (OSError, smtplib.SMTPException, ValueError, KeyError) as error:
-        log.warning('Could not verify %s delivery (%s)', kind, type(error).__name__)
+    except Exception as error:
+        log.exception('Could not complete %s delivery (%s)', kind, type(error).__name__)
     finally:
-        store.complete_mail(row['traveler'], kind, success)
+        store.complete_mail(row['traveler'], kind, success, row.get(f'{kind}_version'))
 
 
 def parse_reply(message):
-    reply = str(message.get('In-Reply-To', ''))
+    reply = ' '.join((str(message.get('In-Reply-To', '')), *message.get_all('References', [])))
     match = re.search(r'<checkin\.([A-Za-z0-9_-]{32})@[^>\s]+>', reply)
     sender = parseaddr(str(message.get('From', '')))[1]
     if not match or not sender:
         return None
-    part = message.get_body(preferencelist=('plain',))
+    part = message.get_body(preferencelist=('plain', 'html'))
     content = part.get_content() if part else ''
+    if part and part.get_content_type() == 'text/html':
+        from html import unescape
+        content = re.sub(r'<[^>]+>', ' ', content)
+        content = unescape(content)
     lines = []
     for line in content.splitlines():
-        if line.lstrip().startswith('>') or re.match(r'^(?:On .+ wrote:|-----Original Message-----)', line, re.I):
+        if (line.lstrip().startswith('>') or re.match(r'^(?:On .+ wrote:|-----Original Message-----|From:|Sent:|To:|Subject:|보낸 사람:|보낸 날짜:|받는 사람:|제목:|差出人:|送信日時:|宛先:|件名:)', line, re.I)):
             break
         if line.strip():
             lines.append(line.strip())
@@ -127,14 +134,25 @@ def parse_reply(message):
 
 
 def collect_replies(store):
+    with imap_lock:
+        return _collect_replies(store)
+
+
+def _collect_replies(store):
     mailbox = imaplib.IMAP4 if LOCAL_MAIL_TEST else imaplib.IMAP4_SSL
-    with mailbox(IMAP_HOST, int(os.getenv('CHECKIN_IMAP_PORT', '993')), timeout=12) as inbox:
+    context = None if LOCAL_MAIL_TEST else ssl.create_default_context()
+    connection = (mailbox(IMAP_HOST, int(os.getenv('CHECKIN_IMAP_PORT', '993')), timeout=12)
+                  if LOCAL_MAIL_TEST else mailbox(IMAP_HOST, int(os.getenv('CHECKIN_IMAP_PORT', '993')),
+                                                   ssl_context=context, timeout=12))
+    with connection as inbox:
         inbox.login(IMAP_USER, IMAP_PASSWORD)
         inbox.select(os.getenv('CHECKIN_IMAP_MAILBOX', 'INBOX'))
-        status, results = inbox.uid('search', None, 'UNSEEN', 'HEADER', 'In-Reply-To', '"<checkin."')
+        # References-only replies are valid too, and IMAP HEADER search matching
+        # varies across servers. Parse a bounded set of unseen messages instead.
+        status, results = inbox.uid('search', None, 'UNSEEN')
         if status != 'OK':
             return
-        for uid in results[0].split()[:50]:
+        for uid in results[0].split()[-50:]:
             status, body = inbox.uid('fetch', uid, '(BODY.PEEK[]<0.131072>)')
             if status != 'OK':
                 continue
@@ -142,10 +160,10 @@ def collect_replies(store):
             if raw:
                 try:
                     reply = parse_reply(BytesParser(policy=policy.default).parsebytes(raw))
-                except (LookupError, UnicodeError, ValueError):
+                except Exception as error:
+                    log.warning('Could not parse a reply email (%s)', type(error).__name__)
                     continue
-                if reply:
-                    store.record_email_reply(*reply)
+                if reply and store.record_email_reply(*reply):
                     inbox.uid('store', uid, '+FLAGS', '(\\Seen)')
         if IMPORT_MAILBOX:
             import_booking_mail(inbox, store)
@@ -166,8 +184,12 @@ def import_booking_mail(inbox, store):
         if not raw:
             continue
         try:
+            parsed_message = BytesParser(policy=policy.default).parsebytes(raw)
+            if parsed_message.get('In-Reply-To') or parsed_message.get('References'):
+                inbox.uid('store', uid, '+FLAGS', '(\\Seen)')
+                continue
             queue_reservation(store, raw)
-        except (LookupError, UnicodeError, ValueError) as error:
+        except Exception as error:
             log.warning('Could not parse a reservation email (%s)', type(error).__name__)
             store.record_import_issue(uid.decode('ascii', errors='replace'),
                                       '예약 정보 자동 인식에 실패했어요. 예약확인서를 직접 불러와 확인해 주세요.')
