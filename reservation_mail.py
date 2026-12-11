@@ -1,12 +1,11 @@
 import hashlib
 import json
-import os
 import re
 from email import policy
 from email.parser import BytesParser
 from html.parser import HTMLParser
 
-from booking import Delivery, Reservation, extract, read_date
+from booking import Reservation, extract, read_date
 
 
 class MailText(HTMLParser):
@@ -90,36 +89,8 @@ def parse_reservation_email(raw):
 def queue_reservation(store, raw):
     fields = parse_reservation_email(raw)
     booking = Reservation.model_validate({k: v for k, v in fields.items() if k in Reservation.model_fields and v != ''})
-    origin = os.getenv('PUBLIC_BASE_URL', 'http://127.0.0.1:8765')
-    outbound_transport_allowed = origin.startswith('https://') or os.getenv('CHECKIN_LOCAL_MAIL_TEST') == '1'
-    auto_send = (outbound_transport_allowed and os.getenv('CHECKIN_AUTO_SEND_IMPORTED') == '1' and
-                 all(os.getenv(key) for key in ('CHECKIN_SEND_TOKEN', 'CHECKIN_SMTP_HOST', 'CHECKIN_MAIL_FROM',
-                                                'CHECKIN_IMAP_HOST', 'CHECKIN_IMAP_USER', 'CHECKIN_IMAP_PASSWORD',
-                                                'CHECKIN_IMPORT_MAILBOX')))
-    contact_json = os.getenv('CHECKIN_AUTO_PROPERTY_EMAILS', '{}')
-    try:
-        contacts = json.loads(contact_json)
-    except json.JSONDecodeError as error:
-        raise ValueError('숙소 자동 확인 연락처 설정이 올바른 JSON이 아니에요.') from error
-    if not isinstance(contacts, dict):
-        raise ValueError('숙소 자동 확인 연락처는 숙소명과 이메일 주소의 JSON 객체여야 해요.')
-    property_email = ''
-    if auto_send:
-        property_email = next((value for name, value in contacts.items()
-                               if isinstance(name, str) and name.strip().casefold() == booking.property_name.casefold()), '')
-        if property_email:
-            try:
-                property_email = Delivery(property_email=property_email).property_email
-            except ValueError:
-                property_email = ''
-    traveler_email = os.getenv('CHECKIN_AUTO_TRAVELER_EMAIL', '') if property_email else ''
-    if traveler_email:
-        try:
-            traveler_email = Delivery(traveler_email=traveler_email).traveler_email
-        except ValueError:
-            traveler_email = ''
     store.import_reservation(booking_key(booking.property_name, booking.reference, booking.check_in),
-                             json.dumps(fields, ensure_ascii=False), property_email, traveler_email)
+                             json.dumps(fields, ensure_ascii=False))
 
 
 def booking_key(property_name, reference, check_in):

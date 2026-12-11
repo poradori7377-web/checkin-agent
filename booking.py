@@ -173,6 +173,7 @@ class Store:
                 'email_reply': '', 'precheckin_completed_at': '',
                 'mail_ref': '', 'reply_precheckin_url': '',
                 'delivery_version': '0', 'notification_version': '0',
+                'consented_at': '', 'consent_scope': '',
             }.items():
                 if column not in columns:
                     connection.execute(f"ALTER TABLE requests ADD COLUMN {column} TEXT NOT NULL DEFAULT '{default}'")
@@ -204,20 +205,26 @@ class Store:
         finally:
             connection.close()
 
-    def create(self, booking, demo=False, delivery=None):
+    def create(self, booking, demo=False, delivery=None, consent_granted=False):
         delivery = delivery or Delivery()
         traveler, host = (secrets.token_urlsafe(24) for _ in range(2))
         state = 'demo_sent' if demo else 'queued' if delivery.property_email else 'manual'
         with self.connect() as connection:
-            connection.execute('''INSERT INTO requests(traveler, host, mail_ref, booking, demo, created_at, property_email, traveler_email, delivery)
-                               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)''', (traveler, host, secrets.token_urlsafe(24), booking.model_dump_json(), demo,
-                               now(), delivery.property_email, delivery.traveler_email, state))
+            connection.execute('''INSERT INTO requests(traveler, host, mail_ref, booking, demo, created_at, property_email, traveler_email, delivery,
+                               consented_at, consent_scope) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)''',
+                               (traveler, host, secrets.token_urlsafe(24), booking.model_dump_json(), demo, now(),
+                                delivery.property_email, delivery.traveler_email, state,
+                                now() if consent_granted else '',
+                                'booking_details_to_property_and_reply_tracking' if consent_granted else ''))
         return self.read(traveler, 'traveler')
 
-    def import_reservation(self, dedupe, booking_json, property_email='', traveler_email=''):
+    def import_reservation(self, dedupe, booking_json, property_email='', traveler_email='', consent_granted=False):
         parsed = json.loads(booking_json)
         booking = Reservation.model_validate({key: value for key, value in parsed.items()
                                              if key in Reservation.model_fields and value != ''})
+        if not consent_granted:
+            property_email = ''
+            traveler_email = ''
         traveler = secrets.token_urlsafe(24) if property_email else ''
         host = secrets.token_urlsafe(24) if property_email else ''
         delivery = Delivery(property_email=property_email, traveler_email=traveler_email)
@@ -225,9 +232,11 @@ class Store:
             inserted = connection.execute('''INSERT OR IGNORE INTO imported_reservations(dedupe, booking, imported_at, traveler)
                 VALUES (?, ?, ?, ?)''', (dedupe, booking_json, now(), traveler)).rowcount
             if inserted and property_email:
-                connection.execute('''INSERT INTO requests(traveler, host, mail_ref, booking, demo, created_at, property_email, traveler_email, delivery)
-                    VALUES (?, ?, ?, ?, 0, ?, ?, ?, 'queued')''',
-                    (traveler, host, secrets.token_urlsafe(24), booking.model_dump_json(), now(), delivery.property_email, delivery.traveler_email))
+                connection.execute('''INSERT INTO requests(traveler, host, mail_ref, booking, demo, created_at, property_email, traveler_email,
+                    delivery, consented_at, consent_scope) VALUES (?, ?, ?, ?, 0, ?, ?, ?, 'queued', ?, ?)''',
+                    (traveler, host, secrets.token_urlsafe(24), booking.model_dump_json(), now(),
+                     delivery.property_email, delivery.traveler_email, now(),
+                     'booking_details_to_property_and_reply_tracking'))
         return bool(inserted)
 
     def register_judge_trial(self, trial_token, dedupe, max_trials=100):
@@ -265,6 +274,8 @@ class Store:
                 connection.execute('''INSERT INTO requests(traveler, host, mail_ref, booking, demo, created_at, property_email, traveler_email, delivery)
                     VALUES (?, ?, ?, ?, 0, ?, 'hotel@checkin.test', 'guest@checkin.test', 'queued')''',
                     (traveler, host, secrets.token_urlsafe(24), reservation.model_dump_json(), now()))
+                connection.execute("UPDATE requests SET consented_at=?, consent_scope='contest_simulation_opt_in' WHERE traveler=?",
+                                   (now(), traveler))
         return self.read(self.judge_trial(trial_token)['traveler'], 'traveler')
 
     def imported_reservations(self):
@@ -332,8 +343,10 @@ class Store:
         if column not in ('delivery', 'notification'):
             raise ValueError('지원하지 않는 발송 유형이에요.')
         with self.connect() as connection:
+            consent_filter = "AND (demo=1 OR consented_at<>'')" if column == 'delivery' else ''
             row = connection.execute(f'''UPDATE requests SET {column}='sending' WHERE traveler=(
-                SELECT traveler FROM requests WHERE {column}='queued' AND (? IS NULL OR traveler=?) ORDER BY created_at LIMIT 1
+                SELECT traveler FROM requests WHERE {column}='queued' {consent_filter}
+                AND (? IS NULL OR traveler=?) ORDER BY created_at LIMIT 1
             ) AND {column}='queued' RETURNING *''', (traveler, traveler)).fetchone()
         return dict(row) if row else None
 
@@ -353,6 +366,7 @@ class Store:
         with self.connect() as connection:
             connection.execute("UPDATE requests SET delivery='unknown' WHERE delivery='sending'")
             connection.execute("UPDATE requests SET notification='unknown' WHERE notification='sending'")
+            connection.execute("UPDATE requests SET delivery='manual' WHERE delivery='queued' AND demo=0 AND consented_at=''")
 
     def record_email_reply(self, host, sender, status, message):
         with self.connect() as connection:
@@ -468,6 +482,7 @@ def view(row, role, origin='', include_host_link=False, include_demo_host_link=T
                       property_email=row['property_email'],
                       request_message=request_message(booking, host_link if expose_host_link else ''))
         result['precheckin_completed_at'] = row.get('precheckin_completed_at') or None
+        result['consented_at'] = row.get('consented_at') or None
         result['reply_precheckin_url'] = row.get('reply_precheckin_url') or None
         if result['reply_precheckin_url']:
             url_host = (urlsplit(result['reply_precheckin_url']).hostname or '').lower()

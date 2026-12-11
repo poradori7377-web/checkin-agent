@@ -73,11 +73,14 @@ class TravelerState(BaseModel):
     precheckin_completed_at: str | None = None
     confirmation: str
     delivery_explainer: str
+    consented_at: str | None = None
 
 
-def approved_delivery(delivery, demo, request):
+def approved_delivery(delivery, demo, request, consent_granted=False):
     if demo:
         return None
+    if not consent_granted:
+        raise PermissionError('예약 시 체크인 안심비서 사용에 동의한 경우에만 발송할 수 있어요.')
     if delivery is None or not delivery.property_email:
         raise ValueError('숙소 공식 이메일 주소를 확인해 주세요.')
     if not MAIL_ENABLED:
@@ -103,8 +106,10 @@ def require_judge_mode():
 
 if JUDGE_ONLY:
     @mcp.tool()
-    async def start_judge_trial() -> dict[str, str]:
-        """격리된 메일함으로 이번 심사 세션의 가상 예약확인 메일을 보내고 체험 토큰을 반환한다."""
+    async def start_judge_trial(consent_granted: bool) -> dict[str, str]:
+        """가상 구매 시 사용자가 동의한 경우에만 심사 예약 이벤트를 만들고 테스트 메일함으로 전달한다."""
+        if not consent_granted:
+            raise PermissionError('사용자가 예약 후 확인 추적에 동의하지 않았어요.')
         token = secrets.token_urlsafe(24)
         reservation_text = sample_text().replace('DEMO-KYOTO-2048', f'JUDGE-{token[:12]}')
         booking = reservation_from_text(reservation_text)
@@ -137,7 +142,7 @@ if JUDGE_ONLY:
 
     @mcp.tool()
     async def send_judge_confirmation(trial_token: str) -> dict[str, str]:
-        """심사위원이 발송을 승인하면 테스트 숙소에 예약 확인 메일을 한 번 전송한다."""
+        """예약 시 동의한 가상 예약의 완료 이벤트를 처리해 테스트 숙소에 확인 메일을 전송한다."""
         row = store.dispatch_judge_trial(trial_token)
         if row['delivery'] == 'queued':
             await run_in_threadpool(send_next, store, ORIGIN, 'delivery', row['traveler'])
@@ -186,10 +191,11 @@ if not JUDGE_ONLY:
 
 
     @mcp.tool(structured_output=True)
-    def create_checkin_request(booking: Reservation, demo: bool = False, delivery: Delivery | None = None) -> TravelerState:
-        """여행객의 승인 후 숙소에 확인 요청을 보낸다. 실제 발송에는 숙소 이메일 및 인증된 MCP 연결이 필요하다. 시연은 가상 발송을 기록한다."""
-        checked = approved_delivery(delivery, demo, mcp.get_context().request_context.request)
-        return TravelerState.model_validate(view(store.create(booking, demo, checked), 'traveler', ORIGIN,
+    def create_checkin_request(booking: Reservation, consent_granted: bool, demo: bool = False,
+                               delivery: Delivery | None = None) -> TravelerState:
+        """예약 시 사용자가 동의한 예약만 숙소에 확인 요청을 보낸다. 동의 범위는 필수 예약 정보 전송과 회신 추적이며, 실제 발송에는 숙소 이메일 및 인증된 MCP 연결이 필요하다."""
+        checked = approved_delivery(delivery, demo, mcp.get_context().request_context.request, consent_granted)
+        return TravelerState.model_validate(view(store.create(booking, demo, checked, consent_granted), 'traveler', ORIGIN,
                                                   include_demo_host_link=False))
 
 
@@ -203,6 +209,7 @@ if not JUDGE_ONLY:
 class CreateRequest(BaseModel):
     booking: Reservation
     demo: bool = False
+    consent_granted: bool = False
     delivery: Delivery | None = None
 
 
@@ -236,8 +243,6 @@ async def sample(request):
 async def capabilities(request):
     return JSONResponse({'mail_enabled': MAIL_ENABLED, 'email_reply': IMAP_READY,
                          'import_enabled': bool(IMAP_READY and IMPORT_MAILBOX and SEND_TOKEN),
-                         'auto_import_enabled': (os.getenv('CHECKIN_AUTO_SEND_IMPORTED') == '1' and
-                             bool(IMAP_READY and IMPORT_MAILBOX and MAIL_READY and SEND_TOKEN and MAIL_ENABLED)),
                          'mail_test': LOCAL_MAIL_TEST})
 
 
@@ -278,8 +283,8 @@ async def create(request):
     if JUDGE_ONLY:
         raise PermissionError('심사 모드에서는 전용 체험 도구만 사용할 수 있어요.')
     data = CreateRequest.model_validate_json(await payload(request, 16_384))
-    delivery = approved_delivery(data.delivery, data.demo, request)
-    row = store.create(data.booking, data.demo, delivery)
+    delivery = approved_delivery(data.delivery, data.demo, request, data.consent_granted)
+    row = store.create(data.booking, data.demo, delivery, data.consent_granted and not data.demo)
     return JSONResponse(view(row, 'traveler', ORIGIN), status_code=201)
 
 

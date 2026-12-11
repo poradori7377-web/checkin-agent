@@ -11,7 +11,6 @@ const endpoint = token ? `/api/${role}/${encodeURIComponent(token)}` : '';
 let toastTimer;
 let sampleMode = false;
 let mailEnabled = false;
-let autoImportEnabled = false;
 let selectedAutoImport = false;
 let importedBookings = [];
 let lastState = '';
@@ -126,7 +125,7 @@ async function refreshImports() {
     : '';
   for (const [index, item] of importedBookings.entries()) {
     const booking = item.booking;
-    const suffix = item.automation ? ' · 자동 요청 등록됨' : autoImportEnabled ? ' · 연락처 미등록, 검토 필요' : '';
+    const suffix = item.automation ? ' · 자동 요청 등록됨' : ' · 동의 확인 후 처리';
     select.add(new Option(`${booking.property_name} · ${booking.check_in}${suffix}`, index));
   }
   if (previous) {
@@ -146,12 +145,9 @@ function setupCreate() {
   byId('create-view').hidden = false;
   api('/api/capabilities').then(data => {
     mailEnabled = data.mail_enabled;
-    autoImportEnabled = data.auto_import_enabled;
     byId('import-panel').hidden = !data.import_enabled;
     if (data.import_enabled) {
-      byId('import-help').textContent = data.auto_import_enabled
-        ? '연결된 예약 메일함을 확인합니다. 사전에 등록한 숙소 연락처와 일치하는 예약은 자동 확인 요청을 보내고 회신을 추적할 수 있어요. 나머지는 검토 대기 목록에 둡니다.'
-        : '예약 메일함 연결이 준비됐어요. 자동 발송을 켜면 등록된 숙소 연락처와 일치하는 새 예약에 확인 요청을 보냅니다.';
+      byId('import-help').textContent = '예약확인 메일을 가져와 내용을 정리합니다. 구매 시 체크인 안심비서 사용에 동의한 기록이 확인되지 않은 예약은 메일을 보내지 않으며, 에이전트에서 동의 상태를 확인해야 합니다.';
     }
     byId('mail-test-note').hidden = !data.mail_test;
     showMailFields();
@@ -213,12 +209,14 @@ function setupCreate() {
       const booking = Object.fromEntries(fields.map(name => [name, name === 'international' ? byId(name).checked : byId(name).value.trim()]));
       booking.check_out ||= null;
       const demo = sampleMode && booking.reference === 'DEMO-KYOTO-2048';
+      const consentGranted = demo || byId('consent').checked;
+      if (!demo && !consentGranted) throw new Error('예약 시 체크인 안심비서 사용에 동의한 예약만 처리할 수 있어요.');
       const summary = `${booking.property_name}\n투숙객: ${booking.guest}\n예약번호: ${booking.reference}\n입실일: ${booking.check_in}${booking.check_out ? `\n퇴실일: ${booking.check_out}` : ''}\n받는 곳: ${demo ? '가상 시연 숙소' : byId('property-email').value.trim() || '숙소 이메일 입력 필요'}${booking.precheckin_url ? `\n사전 체크인 링크: ${new URL(booking.precheckin_url).hostname}` : ''}`;
       if (!window.confirm(`아래 예약 정보로 숙소 확인 요청을 보낼까요?\n\n${summary}\n\n메일 전송은 숙소가 예약을 확인했다는 뜻이 아닙니다.`)) return;
       if (!demo && !mailEnabled) throw new Error('현재는 샘플로 메일을 보내볼 수 있어요. 위의 일본 숙소 샘플을 사용해 주세요.');
       const delivery = demo ? undefined : {property_email: byId('property-email').value.trim(), traveler_email: byId('traveler-email').value.trim()};
       if (!demo && !delivery.property_email) throw new Error('숙소 공식 이메일을 입력해 주세요.');
-      const options = post({booking, demo, delivery});
+      const options = post({booking, demo, delivery, consent_granted: consentGranted});
       if (!demo) options.headers.Authorization = `Bearer ${byId('send-token').value.trim()}`;
       const result = await api('/api/requests', options);
       location.assign(result.traveler_url);
