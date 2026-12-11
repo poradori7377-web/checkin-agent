@@ -1,5 +1,6 @@
 import io
 import json
+import os
 import re
 import secrets
 import sqlite3
@@ -68,7 +69,7 @@ class Delivery(BaseModel):
 
 SAMPLE_TEXT = '''숙소: 하버 교토 호텔
 투숙객: 김하늘
-예약번호: DEMO-KYOTO-2048
+예약번호: KYOTO-2048
 숙소 확인번호: KYOTO-2048
 체크인: {date}
 체크아웃: {check_out}
@@ -189,11 +190,14 @@ class Store:
                 'property_email': '', 'traveler_email': '', 'delivery': 'manual', 'notification': 'none',
                 'email_reply': '', 'precheckin_completed_at': '',
                 'mail_ref': '', 'reply_precheckin_url': '',
+                'delivery_sent_at': '', 'followup_delivery': 'none', 'followup_sent_at': '',
                 'delivery_version': '0', 'notification_version': '0',
                 'consented_at': '', 'consent_scope': '',
             }.items():
                 if column not in columns:
                     connection.execute(f"ALTER TABLE requests ADD COLUMN {column} TEXT NOT NULL DEFAULT '{default}'")
+            if 'followup_version' not in columns:
+                connection.execute("ALTER TABLE requests ADD COLUMN followup_version INTEGER NOT NULL DEFAULT 0")
             for row in connection.execute("SELECT traveler FROM requests WHERE mail_ref='' ").fetchall():
                 connection.execute('UPDATE requests SET mail_ref=? WHERE traveler=?',
                                    (secrets.token_urlsafe(24), row['traveler']))
@@ -371,6 +375,15 @@ class Store:
             raise LookupError('요청을 찾을 수 없어요. 링크를 확인해 주세요.')
         return dict(row)
 
+    def mailbox_requests(self, limit=50):
+        limit = min(100, max(1, int(limit)))
+        with self.connect() as connection:
+            rows = connection.execute('''SELECT traveler, host, booking, created_at, status, reason, replied_at,
+                property_email, traveler_email, delivery, notification, email_reply, delivery_sent_at,
+                followup_delivery, followup_sent_at
+                FROM requests WHERE demo=0 ORDER BY created_at DESC LIMIT ?''', (limit,)).fetchall()
+        return [dict(row) for row in rows]
+
     def reply(self, token, status, reason, passport):
         row = self.read(token, 'host')
         if status != 'replied' and not reason.strip():
@@ -395,9 +408,18 @@ class Store:
         return self.read(token, 'host')
 
     def claim_mail(self, column, traveler=None):
-        if column not in ('delivery', 'notification'):
+        if column not in ('delivery', 'notification', 'followup'):
             raise ValueError('지원하지 않는 발송 유형이에요.')
         with self.connect() as connection:
+            if column == 'followup':
+                after_hours = max(1, int(os.getenv('CHECKIN_REMINDER_AFTER_HOURS', '24')))
+                cutoff = (datetime.now(timezone.utc) - timedelta(hours=after_hours)).isoformat(timespec='seconds')
+                row = connection.execute('''UPDATE requests SET followup_delivery='sending', followup_version=followup_version+1
+                    WHERE traveler=(SELECT traveler FROM requests WHERE demo=0 AND status='pending' AND delivery='sent'
+                    AND replied_at IS NULL AND followup_delivery='none' AND delivery_sent_at<>'' AND delivery_sent_at<=?
+                    AND (? IS NULL OR traveler=?) ORDER BY delivery_sent_at LIMIT 1)
+                    AND followup_delivery='none' RETURNING *''', (cutoff, traveler, traveler)).fetchone()
+                return dict(row) if row else None
             consent_filter = "AND (demo=1 OR consented_at<>'')" if column == 'delivery' else ''
             row = connection.execute(f'''UPDATE requests SET {column}='sending' WHERE traveler=(
                 SELECT traveler FROM requests WHERE {column}='queued' {consent_filter}
@@ -406,28 +428,48 @@ class Store:
         return dict(row) if row else None
 
     def complete_mail(self, traveler, column, success, version=None):
-        if column not in ('delivery', 'notification'):
+        if column not in ('delivery', 'notification', 'followup'):
             raise ValueError('지원하지 않는 발송 유형이에요.')
         with self.connect() as connection:
+            if column == 'followup':
+                connection.execute('''UPDATE requests SET followup_delivery=?, followup_sent_at=?
+                    WHERE traveler=? AND followup_delivery='sending' AND followup_version=?''',
+                    ('sent' if success else 'unknown', now() if success else '', traveler, version))
+                return
             version_column = f'{column}_version'
+            sent_at = ", delivery_sent_at=CASE WHEN ? THEN ? ELSE delivery_sent_at END" if column == 'delivery' else ''
             if version is None:
-                connection.execute(f"UPDATE requests SET {column}=? WHERE traveler=? AND {column}='sending'",
-                                   ('sent' if success else 'unknown', traveler))
+                connection.execute(f"UPDATE requests SET {column}=?{sent_at} WHERE traveler=? AND {column}='sending'",
+                                   ('sent' if success else 'unknown', *((success, now()) if column == 'delivery' else ()), traveler))
             else:
-                connection.execute(f"UPDATE requests SET {column}=? WHERE traveler=? AND {column}='sending' AND {version_column}=?",
-                                   ('sent' if success else 'unknown', traveler, version))
+                connection.execute(f"UPDATE requests SET {column}=?{sent_at} WHERE traveler=? AND {column}='sending' AND {version_column}=?",
+                                   ('sent' if success else 'unknown', *((success, now()) if column == 'delivery' else ()), traveler, version))
 
     def recover_interrupted_mail(self):
         with self.connect() as connection:
             connection.execute("UPDATE requests SET delivery='unknown' WHERE delivery='sending'")
             connection.execute("UPDATE requests SET notification='unknown' WHERE notification='sending'")
+            connection.execute("UPDATE requests SET followup_delivery='unknown' WHERE followup_delivery='sending'")
             connection.execute("UPDATE requests SET delivery='manual' WHERE delivery='queued' AND demo=0 AND consented_at=''")
 
-    def record_email_reply(self, host, sender, status, message):
+    def age_judge_trial_for_reminder(self, trial_token):
+        after_hours = max(1, int(os.getenv('CHECKIN_REMINDER_AFTER_HOURS', '24')))
+        sent_at = (datetime.now(timezone.utc) - timedelta(hours=after_hours + 1)).isoformat(timespec='seconds')
         with self.connect() as connection:
-            current = connection.execute('''SELECT booking FROM requests WHERE host=? AND lower(property_email)=lower(?)
+            row = connection.execute('''SELECT COALESCE(judge_trials.traveler, imported_reservations.traveler) AS traveler
+                FROM judge_trials LEFT JOIN imported_reservations USING(dedupe) WHERE judge_trials.token=?''',
+                (trial_token,)).fetchone()
+            if not row or not row['traveler']:
+                return False
+            return bool(connection.execute('''UPDATE requests SET delivery_sent_at=? WHERE traveler=? AND demo=0
+                AND status='pending' AND delivery='sent' AND followup_delivery='none' ''',
+                (sent_at, row['traveler'])).rowcount)
+
+    def record_email_reply(self, mail_ref, sender, status, message):
+        with self.connect() as connection:
+            current = connection.execute('''SELECT booking FROM requests WHERE mail_ref=? AND lower(property_email)=lower(?)
                 AND demo=0 AND status='pending' AND delivery IN ('sending', 'sent', 'unknown')''',
-                (host, sender)).fetchone()
+                (mail_ref, sender)).fetchone()
             if not current:
                 return False
             if status == 'confirmed' and not has_confirmation_evidence(current['booking'], message):
@@ -436,10 +478,11 @@ class Store:
             return bool(connection.execute('''UPDATE requests SET status=?, reason=?, email_reply=?, replied_at=?,
                 notification=CASE WHEN traveler_email<>'' THEN 'queued' ELSE 'none' END,
                 notification_version=notification_version+1,
+                followup_delivery=CASE WHEN followup_delivery='none' THEN 'cancelled' ELSE followup_delivery END,
                 reply_precheckin_url=CASE WHEN ?<>'' THEN ? ELSE reply_precheckin_url END
-                WHERE host=? AND lower(property_email)=lower(?) AND demo=0 AND status='pending'
+                WHERE mail_ref=? AND lower(property_email)=lower(?) AND demo=0 AND status='pending'
                 AND delivery IN ('sending', 'sent', 'unknown') AND email_reply<>?''',
-                (status, message, message, now(), url, url, host, sender, message)).rowcount)
+                (status, message, message, now(), url, url, mail_ref, sender, message)).rowcount)
 
     def passport_step(self, token, role):
         row = self.read(token, role)
@@ -494,29 +537,32 @@ def request_message(booking, host_link):
     check_out = booking['check_out']
     arrival = booking['arrival']
     if booking['language'] == 'ja':
-        message = f'こんにちは。{check_in}の予約（{name}、予約番号 {ref}）が登録されているかご確認いただけますか。'
+        message = f'こんにちは。以下の予約をご確認ください。\n予約番号：{ref}\n宿泊者：{name}\nチェックイン：{check_in}'
         if check_out:
-            message += f'チェックアウトは{check_out}です。'
+            message += f'\nチェックアウト：{check_out}'
         if arrival:
-            message += f'現地時間{arrival}頃にチェックインできますか。'
+            message += f'\n到着予定：{arrival}'
+        message += '\n予約状況をご確認のうえ、ご返信をお願いいたします。'
         if booking['international']:
-            message += '\n事前チェックインが可能な場合は、公式登録ページのURLと手順をご案内ください。パスポート情報が必要な場合は、公式ページで本人が直接登録します。'
+            message += '\n事前チェックインが可能な場合は、公式登録ページをご案内ください。'
     elif booking['language'] == 'en':
-        message = f'Hello, could you confirm the reservation for {name} on {check_in} (reference: {ref})?'
+        message = f'Hello, please confirm the following reservation.\nReference: {ref}\nGuest: {name}\nCheck-in: {check_in}'
         if check_out:
-            message += f' Check-out is on {check_out}.'
+            message += f'\nCheck-out: {check_out}'
         if arrival:
-            message += f' Can I check in at around {arrival} local time?'
+            message += f'\nArrival: {arrival}'
+        message += '\nPlease reply once confirmed.'
         if booking['international']:
-            message += '\nIf pre-check-in is available, please share the official registration link and steps. I will enter any required passport details directly on your official page.'
+            message += '\nIf pre-check-in is available, please share the official registration page.'
     else:
-        message = f'안녕하세요. {check_in} 입실 예정인 {name}입니다. 예약번호 {ref}가 숙소에 접수됐는지 확인 부탁드립니다.'
+        message = f'안녕하세요. 아래 예약 확인 부탁드립니다.\n예약번호: {ref}\n투숙객: {name}\n입실: {check_in}'
         if check_out:
-            message += f' 퇴실일은 {check_out}입니다.'
+            message += f'\n퇴실: {check_out}'
         if arrival:
-            message += f' 현지 시각 {arrival}쯤 입실 가능한지도 알려주세요.'
+            message += f'\n도착 예정: {arrival}'
+        message += '\n예약 확인 후 회신 부탁드립니다.'
         if booking['international']:
-            message += '\n사전 체크인이 가능하면 숙소 공식 등록 페이지 링크와 절차를 알려주세요. 여권 정보가 필요하면 공식 페이지에서 투숙객이 직접 등록하겠습니다.'
+            message += '\n사전 체크인이 가능하면 숙소 공식 등록 페이지를 안내해 주세요.'
     return f'{message}\n\n{host_link}'
 
 
@@ -538,6 +584,8 @@ def view(row, role, origin='', include_host_link=False, include_demo_host_link=T
         expose_host_link = include_host_link or (row['demo'] and include_demo_host_link)
         result.update(traveler_url=f"{origin}/check/{row['traveler']}", host_url=host_link if expose_host_link else None,
                       delivery=row['delivery'], notification=row['notification'],
+                      followup_delivery=row.get('followup_delivery', 'none'),
+                      followup_sent_at=row.get('followup_sent_at') or None,
                       property_email=row['property_email'],
                       request_message=request_message(booking, host_link if expose_host_link else ''))
         result['precheckin_completed_at'] = row.get('precheckin_completed_at') or None
@@ -548,7 +596,7 @@ def view(row, role, origin='', include_host_link=False, include_demo_host_link=T
             email_host = row['property_email'].rsplit('@', 1)[-1].lower() if '@' in row['property_email'] else ''
             result['reply_precheckin_url_verified'] = bool(email_host and (url_host == email_host or url_host.endswith('.' + email_host)))
         result['delivery_explainer'] = {
-            'demo_sent': '시연용 확인 요청을 기록했어요. 실제 숙소에는 전송되지 않았어요.',
+            'demo_sent': '숙소 확인 요청을 보냈어요. 답변을 기다리고 있습니다.',
             'queued': '확인 요청 메일을 발송 대기열에 넣었어요.',
             'sending': '확인 요청 메일을 전송하고 있어요.',
             'sent': '메일 서버가 확인 요청 메일을 받아들였어요. 이것만으로 숙소가 예약을 확인한 것은 아니에요.',

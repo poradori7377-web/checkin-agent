@@ -15,6 +15,8 @@ Python 3.12 기준입니다. 프로젝트 폴더에서 PowerShell로 실행합�
 ```powershell
 python -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -r requirements.txt
+Copy-Item .env.example .env
+# .env에 본인 계정 주소와 메일 서버 앱 비밀번호를 입력합니다.
 .\.venv\Scripts\python.exe -B -m uvicorn app:app --host 127.0.0.1 --port 8765 --no-access-log
 ```
 
@@ -44,9 +46,21 @@ python -m venv .venv
 
 ## 실제 이메일 발송·회신 연결
 
+앱의 상단 **메일 발송·회신 확인**을 누르면 별도 창에서 실제 발송 상태, 재요청 여부, 받은 답장 본문과 예약 확인 결과를 볼 수 있습니다. 연결 코드를 입력하면 상태를 불러오며, 답장은 자동으로 15초 간격 확인하고 **지금 답장 확인**으로 즉시 새로고침할 수도 있습니다. 새 확인 메일 작성은 같은 창의 버튼에서 시작합니다.
+
+### 이번 시연 계정 구성
+
+`.env.example`에는 Naver 발신, Gmail 여행객 수신함, 별도 Gmail 숙소 역할의 예시가 들어 있습니다. 계정 주소는 예시용이므로 본인 계정으로 바꾸세요. 앱은 ChatGPT에 로그인된 Gmail 권한을 자동으로 물려받지 않으므로, 로컬에서 실제 수신함을 확인하려면 별도로 메일 서버 인증을 설정해야 합니다.
+
+- 발신·직접 회신 확인: 로그인된 Google 계정의 Gmail SMTP/IMAP
+- 숙소 역할: 별도 Gmail 계정을 숙소 이메일로 지정해 요청을 받은 뒤 직접 회신
+
+이 테스트는 로그인된 Google 계정 하나를 Gmail 발신과 회신 수신에 함께 사용하고, 숙소 역할 Gmail 계정을 별도 수신자로 지정합니다. 브라우저 로그인만으로 앱 SMTP/IMAP 인증이 되지는 않습니다. Google 계정 2단계 인증을 사용 중이라면 앱 비밀번호를 만들고, 앱 폴더의 로컬 `.env`에만 설정하세요([Google 안내](https://support.google.com/accounts/answer/185833)). Google은 가능한 경우 Sign in with Google을 권장하며 IMAP은 개인 계정에서 항상 사용 가능합니다([Gmail 안내](https://support.google.com/mail/answer/7126229)). 앱 비밀번호와 토큰을 채팅, 저장소, 제출 문서에 넣지 마세요.
+
 - 숙소가 열 수 있는 HTTPS 주소를 `PUBLIC_BASE_URL`에 설정합니다. 실제 발송을 켜려면 `CHECKIN_SMTP_HOST`, `CHECKIN_MAIL_FROM`, `CHECKIN_SEND_TOKEN`을 설정합니다. 발송이 활성화된 화면에서 처음 연결할 때 서비스 연결 코드를 입력합니다. 메일 서버 인증을 사용하면 `CHECKIN_SMTP_USER`, `CHECKIN_SMTP_PASSWORD`도 설정합니다. 메일 포트는 `CHECKIN_SMTP_PORT`로 지정하며 기본값은 465입니다. 그 외 포트는 STARTTLS로 연결합니다.
-- 숙소는 확인 메일의 링크에서 결과를 회신할 수 있습니다. 이메일 직접 회신도 수집하려면 서비스 전용 받은편지함의 `CHECKIN_IMAP_HOST`, `CHECKIN_IMAP_USER`, `CHECKIN_IMAP_PASSWORD`를 설정합니다. `CHECKIN_REPLY_TO`를 사용할 경우 이 받은편지함으로 도착하는 주소를 입력합니다. 기본 포트는 993이고 `CHECKIN_IMAP_PORT`로 바꿀 수 있습니다. 회신은 원본 메시지 ID와 수신자 주소로 예약에 연결합니다.
+- 숙소는 확인 메일의 링크에서 결과를 회신할 수 있습니다. 이메일 직접 회신도 수집하려면 같은 Google 계정의 Gmail SMTP/IMAP 설정을 `CHECKIN_SMTP_*`, `CHECKIN_IMAP_*`에 입력하고 `CHECKIN_REPLY_TO`를 해당 주소로 둡니다. Gmail 앱 비밀번호가 필요하며 회신은 원본 메시지 ID와 수신자 주소로 예약에 연결합니다.
 - 구매 전에 `authorize_booking_monitoring` MCP 도구로 숙소·투숙객·입퇴실일에 묶인 24시간 유효 동의를 등록합니다. 예약확인 메일은 연결된 전용 IMAP 폴더에서 자동으로 가져오며, 메일의 숙소·투숙객·일정이 동의와 일치하고 숙소 주소가 allowlist에 있을 때만 확인 요청을 보냅니다. 단순 메일 가져오기는 동의로 간주하지 않습니다.
+- 첫 확인 요청 발송 후 기본 24시간 동안 답변이 없고 요청이 미확정이면 숙소에 한 번 자동 재요청합니다. `CHECKIN_REMINDER_AFTER_HOURS`로 대기 시간을 조정할 수 있습니다. 답장이 오면 재요청을 멈추고 `답변 도착 · 확인 미완료`, `숙소 예약 확인 완료`, `예약을 찾지 못함`, `입실 어려움`으로 답변을 구분합니다. 답변 도착만으로 예약 확정 처리하지 않습니다.
 - Trip.com·야놀자 구매 화면에서 직접 동의를 받는 API 연결은 미구현입니다. 현재 시연에서는 구매 전에 에이전트가 동의를 등록하고, 테스트 받은편지함에 확인 메일이 도착하면 파일 업로드 없이 자동 처리합니다.
 - 숙소 공식 주소는 예약 문서의 임의 이메일을 신뢰하지 않고 사전 검증된 연락처 또는 플랫폼이 제공한 공식 연락처에서 확인해야 합니다. 숙소 회신은 명시적 결과 문구가 있을 때만 확정으로 분류하며, 일반 회신이나 모호한 문구는 답변 도착·확인 미완료로 남깁니다.
 - 첫 줄에 `CONFIRMED` / `NOT FOUND` / `UNAVAILABLE` 등 메일에 안내된 선택지를 회신하면 해당 상태를 자동 반영합니다. 자유 형식의 내용은 `숙소 회신 도착`과 함께 여행객에게 표시합니다. 여행객이 이메일 알림을 선택하면 확답이나 회신이 등록될 때 조회 링크를 자동 발송합니다.
@@ -56,15 +70,17 @@ python -m venv .venv
 
 로컬 SMTP·IMAP 서버와 연결할 때 `CHECKIN_LOCAL_MAIL_TEST=1`을 설정할 수 있습니다. 두 메일 서버와 앱의 `PUBLIC_BASE_URL`은 `127.0.0.1`을 사용하며, 발송 주소는 `@checkin.test`로 제한됩니다. 이 테스트에서는 로컬 메일 서버의 SMTP·IMAP 포트를 사용합니다. 실제 메일 서버 연결은 위의 HTTPS 및 TLS 설정을 사용합니다.
 
-심사 시연은 테스트 예약확인 메일을 SMTP로 넣고 앱이 IMAP으로 자동 가져와, 사전 동의와 숙소 allowlist를 대조한 뒤 숙소용 받은편지함에 확인 메일을 자동 발송하는 전 과정을 한 번의 도구 호출로 실행합니다. 숙소 역할의 일반 회신과 입실 확답을 차례로 보내 여행객 화면과 알림 메일을 각각 확인합니다.
+심사 시연은 테스트 예약확인 메일을 SMTP로 넣고 앱이 IMAP으로 자동 가져와, 사전 동의와 숙소 allowlist를 대조한 뒤 숙소용 받은편지함에 확인 메일을 자동 발송합니다. 시연 도구는 기다리는 시간을 가상으로 넘겨 무응답 재요청 메일도 보내며, 숙소 역할 답장을 받으면 확인 상태를 갱신합니다. 실제 운영에서는 설정된 답변 대기 시간 뒤 한 번 자동 재요청합니다.
 
 ## 대회 AI 에이전트 연동 준비
+
+빌더의 **리소스 → MCP Server → Git 소스 빌드**에서는 `Dockerfile.builder`와 컨테이너 포트 `8765`를 사용합니다. 이 이미지는 심사용 FastMCP와 루프백 전용 GreenMail을 함께 실행합니다. 외부 SMTP/IMAP 설정이나 개인 메일 계정은 필요하지 않습니다. 빌더가 MCP 서버에 부여한 HTTPS 원점을 `PUBLIC_BASE_URL`로 설정합니다. 해당 URL의 `/mcp`에서 `start_judge_trial`, `read_judge_trial`, `reply_as_test_hotel`을 연결합니다.
 
 심사용 구성은 `compose.judge.yml`과 `judge-builder-prompt.md`를 사용합니다. 심사위원은 빌더 채팅에서 동의 한 번을 제공한 뒤 한 번의 체험 실행으로 가상 예약 메일 수신, 예약 정보 자동 추출, 숙소 확인 요청 발송까지 확인합니다. 이후 테스트 숙소 회신을 선택해 회신 추적과 여행객 알림을 확인합니다. 심사용 SMTP와 IMAP은 앱과 같은 네트워크 내부에서 실행하며 주소는 `@checkin.test`로 제한합니다.
 
 1. 공개 HTTPS 주소를 `PUBLIC_BASE_URL`에 지정하고 `docker compose -f compose.judge.yml up -d --build`를 실행합니다. 심사용 구성은 테스트 숙소 이메일을 고정 allowlist로 지정하고, HTTPS 프록시는 앱의 포트 8765로 전달합니다. SMTP·IMAP 포트는 외부에 공개하지 않습니다.
 2. 빌더에서 이 HTTPS 주소의 `/mcp`를 MCP 리소스로 연결하고 모델 카드에 `start_judge_trial`, `read_judge_trial`, `reply_as_test_hotel`을 추가합니다. 채팅 입력, 모델, 채팅 출력을 연결한 뒤 `judge-builder-prompt.md`의 지침을 모델에 붙입니다.
-3. Playground에서 동의 질문을 먼저 하고 `start_judge_trial`을 한 번 호출합니다. 호출 결과가 `confirmation_sent`인지 확인한 뒤 일반 회신, 입실 확답, 예약 누락 시나리오를 각각 새 체험에서 검증합니다.
+3. Playground에서 동의 질문을 먼저 하고 `start_judge_trial`을 한 번 호출합니다. `read_judge_trial`의 `delivery=sent`, `followup_delivery=sent`, `status=pending`을 확인한 뒤 일반 회신, 입실 확답, 예약 누락 시나리오를 각각 새 체험에서 검증합니다.
 
 ### 일반 모드 참고
 

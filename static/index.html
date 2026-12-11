@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
-  <meta name="theme-color" content="#123f37">
+  <meta name="theme-color" content="#292438">
   <title>체크인 안심비서</title>
   <link rel="stylesheet" href="/static/style.css">
   <script src="/static/app.js" defer></script>
@@ -11,17 +11,16 @@
 <body>
   <header class="topbar"><div class="top-inner">
     <a href="/" class="brand"><span class="brand-mark" aria-hidden="true">✓</span><span>체크인 안심비서</span></a>
-    <span id="role-label" class="role-label">여행객</span>
+    <nav class="top-actions"><a class="mailbox-link" href="/mail" target="_blank" rel="noopener noreferrer">메일 발송·회신 확인</a><span id="role-label" class="role-label">여행객</span></nav>
   </div></header>
   <main id="app">
     <section id="create-view" hidden>
       <div class="hero"><div class="hero-inner">
         <h1>예약은 한 번,<br>확인은 안심비서가.</h1>
         <p>구매할 때 동의하면 예약확인 메일을 자동으로 읽고, 숙소 확인 요청과 회신 추적을 이어서 처리해요.</p>
-        <p id="mail-test-note" class="test-label" hidden>테스트 메일함 연결됨 · checkin.test 주소만 사용</p>
         <label class="checkbox hero-consent"><input type="checkbox" id="one-touch-consent"> 예약 정보 전송과 숙소 회신 추적에 동의합니다.</label>
-        <button type="button" id="one-touch-demo" class="primary">동의하고 원터치 체험</button>
-        <p class="hero-note">가상 구매 체험 · 실제 예약 연동은 예약 플랫폼 연결이 필요합니다.</p>
+        <button type="button" id="one-touch-demo" class="primary">동의하고 확인 시작</button>
+        <p class="hero-note">예약 직후 숙소에 확인을 요청하고 답변까지 알려드립니다.</p>
       </div></div>
       <details class="manual-tools">
         <summary>예약 메일이나 파일을 직접 확인하기</summary>
@@ -29,7 +28,7 @@
         <section class="card">
           <h2>예약확인 메일 또는 파일</h2>
           <label for="confirmation">예약확인서 내용 붙여넣기</label>
-          <textarea id="confirmation" rows="8" maxlength="12000" placeholder="숙소: 하버 교토 호텔&#10;투숙객: 김하늘&#10;예약번호: DEMO-KYOTO-2048&#10;체크인: YYYY-MM-DD"></textarea>
+          <textarea id="confirmation" rows="8" maxlength="12000" placeholder="숙소: 하버 교토 호텔&#10;투숙객: 김하늘&#10;예약번호: KYOTO-2048&#10;체크인: YYYY-MM-DD"></textarea>
           <div class="actions">
             <label class="button secondary file-button" for="pdf">PDF 선택<input type="file" id="pdf" accept="application/pdf,.pdf"></label>
             <label class="button secondary file-button" for="eml">메일 파일 선택<input type="file" id="eml" accept="message/rfc822,.eml"></label>
@@ -69,8 +68,7 @@
               <label for="send-token">서비스 연결 코드</label><input type="password" id="send-token" autocomplete="current-password">
               <label class="checkbox"><input type="checkbox" id="consent"> 예약 시 체크인 안심비서 사용에 동의했어요. 예약 정보(투숙객·예약번호·일정)를 숙소에 보내고 회신을 추적합니다.</label>
             </div>
-            <p id="mail-note" class="notice" hidden>이 환경에서는 샘플로 자동 발송과 숙소 회신을 체험할 수 있어요.</p>
-            <p id="demo-note" class="notice" hidden>가상 숙소 시연 요청을 만들어요. 실제 이메일은 발송되지 않습니다.</p>
+            <p id="mail-note" class="notice" hidden>메일 계정을 연결하면 확인 요청 발송과 회신 추적을 시작합니다.</p>
             <button type="submit" id="create-request" class="primary full">내용 검토 후 안심 확인 시작</button>
           </form>
         </section>

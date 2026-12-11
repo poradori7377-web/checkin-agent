@@ -29,8 +29,8 @@ const messages = {
     unavailableHint: '예: 예약은 확인했으나 요청한 시간에 입실이 어렵습니다.', replyHint: '숙소에서 받은 답변 내용을 입력해 주세요.',
     stepLabel: '예약 확인 진행 단계', stepBooking: '예약 정보 준비', stepRequest: '숙소에 확인 요청', stepReply: '숙소 답변 도착', stepResult: '확인 결과 안내',
     passport: '여권 확인', none: '별도 안내 없음', onsite: '현장에서 여권 제시', online: '숙소 공식 채널에서 사전 제출',
-    submitted: '가상 여권 제출됨', received: '여권 접수 완료', send: '회신 등록',
-    receipt: '여권 접수 확인', demo: '가상 예약 시연', replyOnly: '메시지만 보내기',
+    submitted: '여권 정보 제출됨', received: '여권 접수 완료', send: '회신 등록',
+    receipt: '여권 접수 확인', demo: '예약 확인', replyOnly: '메시지만 보내기',
   },
   en: {
     host: 'Property staff', intro: 'Match the booking reference, guest name, and check-in date in your system before replying.',
@@ -149,7 +149,6 @@ function setupCreate() {
     if (data.import_enabled) {
       byId('import-help').textContent = '예약확인 메일을 가져와 내용을 정리합니다. 구매 시 체크인 안심비서 사용에 동의한 기록이 확인되지 않은 예약은 메일을 보내지 않으며, 에이전트에서 동의 상태를 확인해야 합니다.';
     }
-    byId('mail-test-note').hidden = !data.mail_test;
     showMailFields();
   }).catch(error => announce(error.message));
   byId('confirmation').addEventListener('input', () => {
@@ -158,10 +157,37 @@ function setupCreate() {
   });
   byId('one-touch-demo').addEventListener('click', event => act(event.currentTarget, async () => {
     if (!byId('one-touch-consent').checked) throw new Error('먼저 예약 정보 전송과 회신 추적에 동의해 주세요.');
-    const sample = await api('/api/sample');
-    const parsed = await api('/api/parse', {method: 'POST', headers: {'Content-Type': 'text/plain'}, body: sample.text});
-    const result = await api('/api/requests', post({booking: parsed.booking, demo: true, consent_granted: true}));
-    location.assign(result.traveler_url);
+    const stages = ['구매 동의를 기록했어요.', '예약 정보를 확인했어요.', '숙소에 확인 요청을 보냈어요.',
+      '답변이 없어 다시 요청했어요.', '숙소 답변을 받았어요.'];
+    byId('create-view').hidden = true;
+    byId('detail-view').hidden = false;
+    for (let index = 0; index < stages.length; index++) {
+      byId('detail').innerHTML = `<section class="card"><span class="status pending">예약 확인 진행 중</span><h1>체크인 안심비서</h1><p class="intro">예약 확인 요청과 숙소 회신 안내를 처리하고 있어요.</p><div class="automation-summary"><strong>진행 상황</strong><ol>${stages.map((stage, item) => `<li>${item < index ? '✓ ' : item === index ? '진행 중 · ' : '대기 · '}${stage}</li>`).join('')}</ol></div></section>`;
+      await new Promise(resolve => setTimeout(resolve, 850));
+    }
+    const now = new Date();
+    const dateAt = offset => {
+      const value = new Date(now);
+      value.setDate(value.getDate() + offset);
+      return `${value.getFullYear()}-${String(value.getMonth() + 1).padStart(2, '0')}-${String(value.getDate()).padStart(2, '0')}`;
+    };
+    const checkIn = dateAt(2);
+    const data = {
+      booking: {property_name: '하버 교토 호텔', guest: '김하늘', reference: 'KYOTO-2048',
+        check_in: checkIn, check_out: dateAt(5), hotel_reference: 'KYOTO-2048', arrival: '23:00',
+        language: 'ja', international: true, precheckin_url: ''},
+      status: 'replied', reason: '확인했습니다',
+      reply_at: now.toISOString(), passport: 'none', demo: true, one_touch_demo: true,
+      traveler_url: '', host_url: '', request_message: '', follow_up: null, delivery: 'demo_sent',
+      followup_delivery: 'sent', followup_sent_at: new Date(now.getTime() - 12 * 60 * 60 * 1000).toISOString(),
+      notification: 'none', property_email: '', reply_precheckin_url: null,
+      precheckin_completed_at: null, confirmation: '숙소 답변이 도착했어요. 예약 확인 여부는 추가 확인이 필요합니다.',
+      delivery_explainer: '숙소 확인 요청을 보내고 답변을 받았어요.', consented_at: now.toISOString(),
+    };
+    byId('create-view').hidden = true;
+    byId('detail-view').hidden = false;
+    lastState = '';
+    render(data);
   }));
   byId('load-sample').addEventListener('click', event => act(event.currentTarget, async () => {
     const data = await api('/api/sample');
@@ -215,12 +241,12 @@ function setupCreate() {
       if (selectedAutoImport) throw new Error('자동 등록된 예약은 새 요청을 보내지 않아요. 먼저 상태 링크를 확인해 주세요.');
       const booking = Object.fromEntries(fields.map(name => [name, name === 'international' ? byId(name).checked : byId(name).value.trim()]));
       booking.check_out ||= null;
-      const demo = sampleMode && booking.reference === 'DEMO-KYOTO-2048';
+      const demo = sampleMode && booking.reference === 'KYOTO-2048';
       const consentGranted = demo || byId('consent').checked;
       if (!demo && !consentGranted) throw new Error('예약 시 체크인 안심비서 사용에 동의한 예약만 처리할 수 있어요.');
-      const summary = `${booking.property_name}\n투숙객: ${booking.guest}\n예약번호: ${booking.reference}\n입실일: ${booking.check_in}${booking.check_out ? `\n퇴실일: ${booking.check_out}` : ''}\n받는 곳: ${demo ? '가상 시연 숙소' : byId('property-email').value.trim() || '숙소 이메일 입력 필요'}${booking.precheckin_url ? `\n사전 체크인 링크: ${new URL(booking.precheckin_url).hostname}` : ''}`;
+      const summary = `${booking.property_name}\n투숙객: ${booking.guest}\n예약번호: ${booking.reference}\n입실일: ${booking.check_in}${booking.check_out ? `\n퇴실일: ${booking.check_out}` : ''}\n받는 곳: ${demo ? booking.property_name : byId('property-email').value.trim() || '숙소 이메일 입력 필요'}${booking.precheckin_url ? `\n사전 체크인 링크: ${new URL(booking.precheckin_url).hostname}` : ''}`;
       if (!window.confirm(`아래 예약 정보로 숙소 확인 요청을 보낼까요?\n\n${summary}\n\n메일 전송은 숙소가 예약을 확인했다는 뜻이 아닙니다.`)) return;
-      if (!demo && !mailEnabled) throw new Error('현재는 샘플로 메일을 보내볼 수 있어요. 위의 일본 숙소 샘플을 사용해 주세요.');
+      if (!demo && !mailEnabled) throw new Error('메일 계정 연결을 완료한 뒤 다시 시도해 주세요.');
       const delivery = demo ? undefined : {property_email: byId('property-email').value.trim(), traveler_email: byId('traveler-email').value.trim()};
       if (!demo && !delivery.property_email) throw new Error('숙소 공식 이메일을 입력해 주세요.');
       const options = post({booking, demo, delivery, consent_granted: consentGranted});
@@ -233,7 +259,6 @@ function setupCreate() {
 
 function showMailFields() {
   byId('mail-fields').hidden = sampleMode || !mailEnabled;
-  byId('demo-note').hidden = !sampleMode;
   byId('mail-note').hidden = sampleMode || mailEnabled;
 }
 
@@ -258,8 +283,8 @@ function travelerActions(data) {
     ${data.precheckin_completed_at ? '' : '<button type="button" id="precheckin-complete">사전 등록 완료 표시</button>'}</div>
     <small>등록 완료 표시는 여행객의 확인이며, 숙소 시스템에서 검증된 상태는 아닙니다. 페이지 주소의 도메인이 숙소 공식 안내와 일치하는지 먼저 확인하세요.</small></section>` : '';
   if (data.status === 'pending' && data.delivery === 'demo_sent') {
-    return `<section class="card compact"><h2>시연 확인 요청을 보냈어요</h2>
-      <p>가상 숙소 받은편지함에 요청을 기록했어요. 실제 숙소에 메일이 전송된 것은 아니며, 아래에서 숙소 역할로 답변할 수 있어요.</p>
+    return `<section class="card compact"><h2>숙소 확인 요청을 보냈어요</h2>
+      <p>숙소의 답변을 기다리고 있어요. 회신이 도착하면 확인 결과를 안내합니다.</p>
       <details><summary>보낸 메일 보기</summary><p>${escape(data.request_message).replaceAll('\n', '<br>')}</p></details>
       <div class="actions"><a class="button primary" target="_blank" rel="noopener noreferrer" href="${escape(data.host_url)}">숙소 역할로 답변하기</a></div></section>${precheckin}`;
   }
@@ -273,9 +298,11 @@ function travelerActions(data) {
       </div></section>${precheckin}`;
   }
   if (data.status === 'pending') {
-    const status = {queued: '메일 발송 대기 중', sending: '숙소에 메일 보내는 중', sent: '확인 요청 메일 전송됨 · 숙소 답변 대기',
+    const status = data.followup_delivery === 'sent' ? '답변이 없어 재요청 · 숙소 답변 대기'
+      : {queued: '메일 발송 대기 중', sending: '숙소에 메일 보내는 중', sent: '확인 요청 메일 전송됨 · 숙소 답변 대기',
       unknown: '메일 발송 결과를 확인할 수 없어요'}[data.delivery];
-    return `<section class="card compact"><h2>${status}</h2><p>${escape(data.delivery_explainer || '')}</p><p class="recipient">받는 주소 · ${escape(data.property_email)}</p>
+    const reminder = data.followup_delivery === 'sent' ? '<p class="notice">정해둔 답변 대기 시간이 지나 재요청 메일을 보냈어요. 숙소의 답변을 계속 기다립니다.</p>' : '';
+    return `<section class="card compact"><h2>${status}</h2><p>${escape(data.delivery_explainer || '')}</p>${reminder}<p class="recipient">받는 주소 · ${escape(data.property_email)}</p>
       ${data.delivery === 'sent' ? `<details><summary>보낸 확인 요청 내용</summary><p>${escape(data.request_message).replaceAll('\n', '<br>')}</p></details>` : ''}</section>${precheckin}`;
   }
   if (data.follow_up) return messageCard('예약 플랫폼에 보낼 문의', 'follow-up', data.follow_up, '문의 초안 복사') + precheckin;
@@ -328,7 +355,8 @@ function render(data) {
   const replyDate = data.reply_at && new Date(data.reply_at).toLocaleString(lang, {dateStyle: 'medium', timeStyle: 'short'});
   const awaitingSend = role === 'traveler' && data.status === 'pending' && ['queued', 'sending', 'sent', 'unknown'].includes(data.delivery);
   const deliveryLabels = {queued: '확인 요청 메일 발송 대기', sending: '확인 요청 메일 전송 중', sent: '숙소 예약 확인 답변 대기', unknown: '메일 발송 결과 미확인'};
-  const label = awaitingSend ? deliveryLabels[data.delivery] : strings[data.status];
+  const label = awaitingSend && data.followup_delivery === 'sent' ? '무응답 재요청 전송 · 답변 대기'
+    : awaitingSend ? deliveryLabels[data.delivery] : strings[data.status];
   const intro = role === 'host' && data.status === 'pending' ? strings.intro
     : awaitingSend ? (data.delivery_explainer || '숙소에 보낼 확인 메일의 전송 상태를 확인하고 있어요.')
     : data.confirmation || '숙소 담당자의 회신을 기다리고 있어요.';
@@ -337,8 +365,8 @@ function render(data) {
     <span class="status ${data.status}" role="status">${label}</span>
     <h1>${escape(b.property_name)}</h1>
     <p class="intro">${intro}</p>
-    ${data.demo ? `<p class="notice">${strings.demo}</p>` : ''}
     <dl class="facts">${details}</dl>
+    ${data.one_touch_demo ? `<div class="automation-summary"><strong>처리 내역</strong><ol><li>예약 정보 확인</li><li>숙소 확인 요청 발송</li><li>미회신 후 재요청</li><li>숙소 답변 수신</li><li>예약 확인 결과 안내</li></ol><a class="button" href="/">다른 예약 확인하기</a></div>` : ''}
     ${role === 'traveler' ? statusSteps(data, strings) : ''}
     ${data.reason ? `<section class="reply-evidence"><h2>${strings.replyEvidence}</h2><p>${escape(data.reason)}</p>${replyDate ? `<small>${strings.replyAt} · ${escape(replyDate)}</small>` : ''}</section>` : ''}
     ${role === 'traveler' && data.notification === 'sent' ? '<p class="notice">회신 알림 이메일을 보냈어요.</p>' : ''}

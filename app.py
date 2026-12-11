@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Literal
 from urllib.parse import urlsplit
 
+from dotenv import load_dotenv
 from mcp.server.fastmcp import FastMCP
 from mcp.server.transport_security import TransportSecuritySettings
 from pydantic import BaseModel, Field, ValidationError
@@ -24,13 +25,16 @@ from starlette.responses import FileResponse, JSONResponse
 from starlette.routing import Route
 from starlette.staticfiles import StaticFiles
 
+ROOT = Path(__file__).resolve().parent
+load_dotenv(ROOT / '.env')
+
 from booking import BookingIntent, Delivery, Reservation, Store, pdf_text, sample_text, view
-from mail_delivery import (IMPORT_MAILBOX, IMAP_READY, LOCAL_MAIL_TEST, MAIL_READY, collect_replies,
-                           confirmation_message_id, send, send_next, test_email)
+from mail_delivery import (IMPORT_MAILBOX, IMAP_HOST, IMAP_READY, IMAP_USER, LOCAL_MAIL_TEST, MAIL_READY, collect_replies,
+                           MAIL_FROM, confirmation_message_id, followup_message_id, request_email,
+                           send, send_next, test_email)
 from reservation_mail import booking_key, parse_reservation_email, reservation_from_text
 
 
-ROOT = Path(__file__).resolve().parent
 ORIGIN = os.getenv('PUBLIC_BASE_URL', 'http://127.0.0.1:8765').rstrip('/')
 origin = urlsplit(ORIGIN)
 if origin.scheme not in ('http', 'https') or not origin.hostname or origin.path or origin.query or origin.fragment or origin.username:
@@ -50,7 +54,7 @@ store = Store(os.getenv('CHECKIN_DB', ROOT / 'checkin.sqlite3'))
 mcp = FastMCP('체크인 안심비서', stateless_http=True, json_response=True,
               transport_security=TransportSecuritySettings(
                   enable_dns_rebinding_protection=True,
-                  allowed_hosts=list({origin.netloc, f'{HOSTNAME}:*', HOSTNAME, '127.0.0.1:*', 'localhost:*'}),
+                  allowed_hosts=list({origin.netloc, *ALLOWED_HOSTS, *(f'{host}:*' for host in ALLOWED_HOSTS)}),
                   allowed_origins=ALLOWED_ORIGINS,
               ))
 
@@ -67,6 +71,8 @@ class TravelerState(BaseModel):
     request_message: str
     follow_up: str | None = None
     delivery: str
+    followup_delivery: Literal['none', 'sending', 'sent', 'unknown', 'cancelled'] = 'none'
+    followup_sent_at: str | None = None
     notification: str
     property_email: str
     reply_precheckin_url: str | None = None
@@ -111,7 +117,9 @@ if JUDGE_ONLY:
         if not consent_granted:
             raise PermissionError('사용자가 예약 후 확인 추적에 동의하지 않았어요.')
         token = secrets.token_urlsafe(24)
-        reservation_text = sample_text().replace('DEMO-KYOTO-2048', f'JUDGE-{token[:12]}')
+        template = sample_text()
+        reference = reservation_from_text(template)['reference']
+        reservation_text = template.replace(reference, f'JUDGE-{token[:12]}')
         booking = reservation_from_text(reservation_text)
         intent = BookingIntent.model_validate({**{key: booking[key] for key in ('property_name', 'guest', 'check_in', 'check_out')},
                                                 'traveler_email': 'guest@checkin.test'})
@@ -135,7 +143,12 @@ if JUDGE_ONLY:
                     await run_in_threadpool(send_next, store, ORIGIN, 'delivery', trial['traveler'])
                 await asyncio.sleep(0.1)
                 row = store.read(trial['traveler'], 'traveler')
-            return {'trial_token': token, 'stage': 'confirmation_sent' if row['delivery'] == 'sent' else row['delivery']}
+            if row['delivery'] == 'sent':
+                await run_in_threadpool(store.age_judge_trial_for_reminder, token)
+                await run_in_threadpool(send_next, store, ORIGIN, 'followup', trial['traveler'])
+                row = store.read(trial['traveler'], 'traveler')
+            stage = 'reminder_sent_after_simulated_silence' if row.get('followup_delivery') == 'sent' else row['delivery']
+            return {'trial_token': token, 'stage': stage}
         return {'trial_token': token, 'stage': 'booking_mail_pending'}
 
     @mcp.tool()
@@ -172,7 +185,8 @@ if JUDGE_ONLY:
         message['From'] = 'hotel@checkin.test'
         message['To'] = 'agent@checkin.test'
         message['Subject'] = 'Re: 宿泊予約の確認のお願い'
-        message['In-Reply-To'] = confirmation_message_id(row['mail_ref'])
+        message['In-Reply-To'] = (followup_message_id(row['mail_ref'])
+                                  if row.get('followup_delivery') == 'sent' else confirmation_message_id(row['mail_ref']))
         if outcome == 'confirmed':
             booking = Reservation.model_validate_json(row['booking'])
             reference = booking.hotel_reference or booking.reference
@@ -180,13 +194,14 @@ if JUDGE_ONLY:
         else:
             reply_text = {'replied': '確認してからご連絡します。',
                           'missing': '予約が見つかりません。',
-                          'unavailable': '予約は確認しましたが、23:00のチェックインには対応できません。'}[outcome]
+                          'unavailable': 'チェックイン不可\n予約は確認しましたが、23:00のチェックインには対応できません。'}[outcome]
         message.set_content(reply_text)
         await run_in_threadpool(send, message)
         await run_in_threadpool(collect_replies, store)
         await run_in_threadpool(send_next, store, ORIGIN, 'notification', row['traveler'])
         updated = store.read(row['traveler'], 'traveler')
-        return {'status': view(updated, 'traveler')['status'], 'notification': updated['notification']}
+        return {'status': view(updated, 'traveler')['status'], 'followup_delivery': updated.get('followup_delivery', 'none'),
+                'notification': updated['notification']}
 
 
 if not JUDGE_ONLY:
@@ -271,7 +286,57 @@ async def sample(request):
 async def capabilities(request):
     return JSONResponse({'mail_enabled': MAIL_ENABLED, 'email_reply': IMAP_READY,
                          'import_enabled': bool(IMAP_READY and IMPORT_MAILBOX and SEND_TOKEN),
+                         'reply_mailbox': IMAP_USER if IMAP_READY else '',
+                         'reply_provider': ('Naver' if 'naver' in IMAP_HOST.lower() else
+                                            'Gmail' if 'gmail' in IMAP_HOST.lower() else 'IMAP'),
                          'mail_test': LOCAL_MAIL_TEST})
+
+
+def mailbox_payload():
+    rows = []
+    for row in store.mailbox_requests():
+        booking = Reservation.model_validate_json(row['booking']).model_dump(mode='json')
+        latest_kind = 'followup' if row.get('followup_delivery') == 'sent' else 'delivery'
+        outgoing = request_email(row, ORIGIN, latest_kind)
+        rows.append({
+            'property_name': booking['property_name'], 'guest': booking['guest'],
+            'reference': booking['reference'], 'check_in': booking['check_in'],
+            'check_out': booking['check_out'], 'property_email': row['property_email'],
+            'traveler_email': row['traveler_email'], 'created_at': row['created_at'],
+            'status': row['status'], 'delivery': row['delivery'],
+            'delivery_sent_at': row['delivery_sent_at'] or None,
+            'followup_delivery': row['followup_delivery'],
+            'followup_sent_at': row['followup_sent_at'] or None,
+            'reply_received': bool(row['email_reply']), 'reply_body': row['email_reply'],
+            'reply_at': row['replied_at'] or None, 'confirmation_status': row['status'],
+            'outgoing_subject': str(outgoing['Subject'] or ''),
+            'outgoing_body': outgoing.get_content(),
+        })
+    return {'mail_enabled': MAIL_ENABLED, 'email_reply': IMAP_READY,
+            'sender': MAIL_FROM if MAIL_READY else '',
+            'reply_mailbox': IMAP_USER if IMAP_READY else '',
+            'reply_provider': ('Naver' if 'naver' in IMAP_HOST.lower() else
+                               'Gmail' if 'gmail' in IMAP_HOST.lower() else 'IMAP'),
+            'items': rows}
+
+
+async def mailbox(request):
+    if not has_mail_access(request):
+        raise PermissionError('메일함 연결 코드를 확인해 주세요.')
+    return JSONResponse(mailbox_payload())
+
+
+async def mailbox_refresh(request):
+    if not has_mail_access(request):
+        raise PermissionError('메일함 연결 코드를 확인해 주세요.')
+    if not IMAP_READY:
+        raise ValueError('회신을 확인할 받은편지함이 연결되지 않았어요. IMAP 설정을 먼저 해 주세요.')
+    try:
+        await run_in_threadpool(collect_replies, store)
+    except Exception as error:
+        log.exception('Could not refresh the reply mailbox (%s)', type(error).__name__)
+        raise RuntimeError('메일함에 연결하지 못했어요. IMAP 서버와 앱 비밀번호 설정을 확인해 주세요.') from error
+    return JSONResponse(mailbox_payload())
 
 
 async def imported(request):
@@ -385,6 +450,7 @@ async def mail_worker():
         try:
             if MAIL_READY and (SEND_TOKEN or JUDGE_ONLY):
                 await run_in_threadpool(send_next, store, ORIGIN, 'delivery')
+                await run_in_threadpool(send_next, store, ORIGIN, 'followup')
                 await run_in_threadpool(send_next, store, ORIGIN, 'notification')
             if IMAP_READY and loop.time() >= next_collection:
                 next_collection = loop.time() + 15
@@ -410,8 +476,10 @@ async def lifespan(app):
 
 app = Starlette(routes=[
     Route('/healthz', healthz),
-    Route('/', page), Route('/check/{token}', page), Route('/host/{token}', page),
+    Route('/', page), Route('/mail', lambda request: FileResponse(ROOT / 'static' / 'mailbox.html')),
+    Route('/check/{token}', page), Route('/host/{token}', page),
     Route('/api/sample', sample), Route('/api/capabilities', capabilities), Route('/api/imported', imported),
+    Route('/api/mailbox', mailbox), Route('/api/mailbox/refresh', mailbox_refresh, methods=['POST']),
     Route('/api/parse', parse, methods=['POST']),
     Route('/api/requests', create, methods=['POST']),
     Route('/api/{role}/{token}', status),

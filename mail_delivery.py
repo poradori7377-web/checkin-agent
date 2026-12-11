@@ -22,7 +22,8 @@ IMAP_USER = os.getenv('CHECKIN_IMAP_USER', '')
 IMAP_PASSWORD = os.getenv('CHECKIN_IMAP_PASSWORD', '')
 IMPORT_MAILBOX = os.getenv('CHECKIN_IMPORT_MAILBOX', '')
 LOCAL_MAIL_TEST = os.getenv('CHECKIN_LOCAL_MAIL_TEST') == '1'
-MAIL_READY = bool(SMTP_HOST and MAIL_FROM)
+MAIL_READY = bool(SMTP_HOST and MAIL_FROM and (LOCAL_MAIL_TEST or
+                  (os.getenv('CHECKIN_SMTP_USER') and os.getenv('CHECKIN_SMTP_PASSWORD'))))
 IMAP_READY = bool(IMAP_HOST and IMAP_USER and IMAP_PASSWORD)
 
 if LOCAL_MAIL_TEST and (SMTP_HOST != '127.0.0.1' or IMAP_HOST != '127.0.0.1'):
@@ -38,6 +39,11 @@ def test_email(address):
 def confirmation_message_id(mail_ref):
     domain = parseaddr(MAIL_FROM)[1].split('@')[-1]
     return f'<checkin.{mail_ref}@{domain}>'
+
+
+def followup_message_id(mail_ref):
+    domain = parseaddr(MAIL_FROM)[1].split('@')[-1]
+    return f'<checkin.{mail_ref}.followup@{domain}>'
 
 STATUS_LABELS = {'confirmed': '숙소 예약 확인 완료', 'missing': '숙소에서 예약을 찾지 못함',
                  'unavailable': '입실 어려움', 'replied': '답변 도착 · 예약 확인 미완료'}
@@ -79,6 +85,33 @@ def send(message):
         connection.send_message(message)
 
 
+def request_email(row, origin, kind='delivery'):
+    data = view(row, 'traveler', origin, include_host_link=True)
+    booking = data['booking']
+    language = booking['language']
+    message = EmailMessage()
+    message['From'] = MAIL_FROM
+    message['To'] = row['property_email']
+    message['Subject'] = f"Re: {SUBJECT[language]}" if kind == 'followup' else SUBJECT[language]
+    message['Message-ID'] = followup_message_id(row['mail_ref']) if kind == 'followup' else confirmation_message_id(row['mail_ref'])
+    if kind == 'followup':
+        message['In-Reply-To'] = confirmation_message_id(row['mail_ref'])
+        message['References'] = confirmation_message_id(row['mail_ref'])
+    if IMAP_READY:
+        message['Reply-To'] = os.getenv('CHECKIN_REPLY_TO', MAIL_FROM)
+    prompt = f'\n\n{PROMPT[language]}' if IMAP_READY else ''
+    body = data['request_message']
+    if kind == 'followup':
+        reminder = {
+            'ko': '앞서 보낸 예약 확인 요청에 아직 답변을 받지 못해 다시 문의드립니다. 예약번호와 투숙객, 입실일을 확인해 회신 부탁드립니다.',
+            'en': 'We have not yet received a reply to our reservation confirmation request. Could you please check the booking reference, guest name, and check-in date and reply?',
+            'ja': '先日お送りした予約確認のお願いについて、まだご返信をいただいていないため、再度ご連絡いたしました。予約番号、宿泊者名、チェックイン日をご確認のうえ、ご返信をお願いいたします。',
+        }[language]
+        body = reminder + '\n\n' + body
+    message.set_content(body + prompt)
+    return message
+
+
 def send_next(store, origin, kind, traveler=None):
     row = store.claim_mail(kind, traveler)
     if not row:
@@ -87,18 +120,11 @@ def send_next(store, origin, kind, traveler=None):
     try:
         data = view(row, 'traveler', origin, include_host_link=True)
         booking = data['booking']
-        message = EmailMessage()
-        message['From'] = MAIL_FROM
-        if kind == 'delivery':
-            language = booking['language']
-            message['To'] = row['property_email']
-            message['Subject'] = SUBJECT[language]
-            message['Message-ID'] = confirmation_message_id(row['mail_ref'])
-            if IMAP_READY:
-                message['Reply-To'] = os.getenv('CHECKIN_REPLY_TO', MAIL_FROM)
-            prompt = f'\n\n{PROMPT[language]}' if IMAP_READY else ''
-            message.set_content(data['request_message'] + prompt)
+        if kind in ('delivery', 'followup'):
+            message = request_email(row, origin, kind)
         else:
+            message = EmailMessage()
+            message['From'] = MAIL_FROM
             message['To'] = row['traveler_email']
             label = STATUS_LABELS[data['status']]
             message['Subject'] = f'숙소 예약 확인 결과 · {label}'
@@ -113,7 +139,7 @@ def send_next(store, origin, kind, traveler=None):
 
 def parse_reply(message):
     reply = ' '.join((str(message.get('In-Reply-To', '')), *message.get_all('References', [])))
-    match = re.search(r'<checkin\.([A-Za-z0-9_-]{32})@[^>\s]+>', reply)
+    match = re.search(r'<checkin\.([A-Za-z0-9_-]{32})(?:\.followup)?@[^>\s]+>', reply)
     sender = parseaddr(str(message.get('From', '')))[1]
     if not match or not sender:
         return None
