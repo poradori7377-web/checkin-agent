@@ -5,7 +5,7 @@ WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt \
     && addgroup --system app && adduser --system --ingroup app --no-create-home app \
-    && mkdir -p /data && chown app:app /data
+    && mkdir -p /data && chown app:app /data && chmod 1777 /data
 COPY --from=mail /usr/lib/jvm /usr/lib/jvm
 RUN ln -s /usr/lib/jvm/zulu21 /opt/java && /opt/java/bin/java -version
 COPY --from=mail /home/greenmail/greenmail-standalone.jar /opt/greenmail.jar

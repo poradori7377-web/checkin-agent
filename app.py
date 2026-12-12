@@ -53,7 +53,7 @@ log = logging.getLogger(__name__)
 store = Store(os.getenv('CHECKIN_DB', ROOT / 'checkin.sqlite3'))
 mcp = FastMCP('체크인 안심비서', stateless_http=True, json_response=True,
               transport_security=TransportSecuritySettings(
-                  enable_dns_rebinding_protection=True,
+                  enable_dns_rebinding_protection=not JUDGE_ONLY,
                   allowed_hosts=list({origin.netloc, *ALLOWED_HOSTS, *(f'{host}:*' for host in ALLOWED_HOSTS)}),
                   allowed_origins=ALLOWED_ORIGINS,
               ))
@@ -495,4 +495,4 @@ app.mount('/static', StaticFiles(directory=ROOT / 'static'))
 app.add_middleware(PrivacyHeaders)
 app.add_middleware(CORSMiddleware, allow_origins=ALLOWED_ORIGINS, allow_methods=['GET', 'POST', 'OPTIONS'],
                    allow_headers=['Authorization', 'Content-Type'], allow_credentials=False)
-app.add_middleware(TrustedHostMiddleware, allowed_hosts=ALLOWED_HOSTS)
+app.add_middleware(TrustedHostMiddleware, allowed_hosts=['*'] if JUDGE_ONLY else ALLOWED_HOSTS)

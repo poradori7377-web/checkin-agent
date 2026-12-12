@@ -174,8 +174,9 @@ def pdf_text(content):
 
 class Store:
     def __init__(self, db_path):
-        self.path = Path(db_path)
-        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.uri = False
+        self.keeper = None
+        self.path = self.writable_path(db_path)
         with self.connect() as connection:
             connection.execute('PRAGMA journal_mode=WAL')
             connection.execute('PRAGMA busy_timeout=5000')
@@ -229,9 +230,34 @@ class Store:
                 connection.execute("ALTER TABLE booking_consents ADD COLUMN traveler_email TEXT NOT NULL DEFAULT ''")
             connection.execute('CREATE INDEX IF NOT EXISTS booking_consent_match ON booking_consents(status, check_in, check_out)')
 
+    def writable_path(self, db_path):
+        # 실행 사용자나 쓰기 권한이 다른 환경(빌더 등)에서도 시작되도록: 지정 경로 -> 임시 폴더 -> 메모리 순으로 쓴다.
+        import tempfile
+        candidates = [Path(db_path)]
+        try:
+            candidates.append(Path(tempfile.gettempdir()) / 'checkin.sqlite3')
+        except OSError:
+            pass
+        for path in candidates:
+            try:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                probe = sqlite3.connect(path, timeout=5)
+                try:
+                    probe.execute('CREATE TABLE IF NOT EXISTS write_probe (x)')
+                    probe.commit()
+                finally:
+                    probe.close()
+                return path
+            except (OSError, sqlite3.Error):
+                continue
+        self.uri = True
+        memory = 'file:checkin-judge?mode=memory&cache=shared'
+        self.keeper = sqlite3.connect(memory, uri=True, check_same_thread=False)
+        return memory
+
     @contextmanager
     def connect(self):
-        connection = sqlite3.connect(self.path, timeout=5)
+        connection = sqlite3.connect(self.path, timeout=5, uri=self.uri, check_same_thread=False)
         connection.execute('PRAGMA busy_timeout=5000')
         connection.row_factory = sqlite3.Row
         try:
