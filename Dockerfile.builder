@@ -6,7 +6,8 @@ COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt \
     && addgroup --system app && adduser --system --ingroup app --no-create-home app \
     && mkdir -p /data && chown app:app /data
-COPY --from=mail /usr/lib/jvm/zulu21 /opt/java
+COPY --from=mail /usr/lib/jvm /usr/lib/jvm
+RUN ln -s /usr/lib/jvm/zulu21 /opt/java && /opt/java/bin/java -version
 COPY --from=mail /home/greenmail/greenmail-standalone.jar /opt/greenmail.jar
 COPY app.py booking.py builder_start.py mail_delivery.py reservation_mail.py ./
 COPY static ./static
